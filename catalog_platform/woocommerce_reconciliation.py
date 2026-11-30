@@ -1,6 +1,7 @@
 """Preview and apply managed catalog changes on the existing queue."""
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, ExitStack
+import hashlib
 import json
 import os
 import tempfile
@@ -14,13 +15,14 @@ from .catalog import audit
 from .database import transaction
 from .models import AuditLog, GenerationJob, Product
 from .reconciliation_index import CatalogIndex, family_digest, norm
+from .reconciliation_images import GallerySync
 from .reconciliation_store import pages, snapshot, LIMIT, PAGE
 from .redis_broker import connection
 from .security import require_role
 from .woocommerce_export import Exporter, store_url
 
 KIND = "wc_reconcile"
-ELIGIBLE = {"missing","publish","remove"}
+ELIGIBLE = {"missing","publish","remove","image_product","image_variation"}
 TTL = 3600
 
 
@@ -57,7 +59,45 @@ def read_page(run,page):
 
 
 def result_view(row):
-    return {k:row[k] for k in ("key","sku","category","remote_status","remote","kind")}
+    result = {k:row[k] for k in ("key","sku","category","remote_status","remote","kind")}
+    result.update(image_state=row.get("image_state"), detail=row.get("detail"),
+                  current_images=[i["src"] for i in row.get("before_images",[])],
+                  app_images=[i["name"] for i in row.get("app_images",[])])
+    return result
+
+
+def account(job):
+    from .accounts import load
+    with transaction() as db:
+        value = load(db,job["tenant_id"],job["actor"])
+    value.update(email=job["actor"],platform_tenant=job["tenant_id"])
+    return value
+
+
+def image_rows(index, job, galleries, source_error, check):
+    for row in index.rows():
+        check()
+        if job["payload"].get("preview") and row["remote"] and not index.db.execute(
+                "SELECT 1 FROM approved WHERE remote=?",(row["remote"],)).fetchone():
+            continue
+        if job["payload"].get("retry_sku") and (norm(job["payload"]["retry_sku"]) not in
+                {norm(row["sku"]),norm(row.get("parent_sku"))}
+                or row["category"] not in {"match","publish","missing","remove"}):
+            continue
+        if job["payload"].get("sync_images") and row["category"] in {"match","publish"}:
+            try:
+                if source_error:
+                    raise ValueError(source_error)
+                state = galleries.plan(row)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                state = "image_skipped"
+                row["detail"] = str(exc)[:180] if type(exc) is ValueError else "No se pudo verificar la galería."
+            row["image_state"] = state
+            if row["category"]=="match":
+                row["category"] = ("image_variation" if row["parent"] else "image_product") if state=="update" else state
+            row["key"] = hashlib.sha256(json.dumps([row["key"],state,row.get("app_images"),row.get("before_images"),row.get("before_hashes")],
+                sort_keys=True).encode()).hexdigest()
+        yield row
 
 
 def process(job, owner):
@@ -82,19 +122,37 @@ def process(job, owner):
     counts = Counter()
     with tempfile.TemporaryDirectory() as work, closing(Exporter(write=applying)) as engine:
         index = CatalogIndex(Path(work)/"catalog.db")
-        with closing(index.db):
+        with closing(index.db), ExitStack() as clients:
             local_snapshot(index,job["tenant_id"])
-            snapshot(engine,index,checkpoint)
+            galleries = source_error = None
+            if payload.get("sync_images"):
+                try:
+                    from studio_api import runtime
+                    drive = runtime._get_drive_service(account(job))
+                    clients.callback(drive.close)
+                    galleries = GallerySync(engine,drive,index.db,checkpoint,cache=connection())
+                    clients.callback(galleries.close)
+                except Exception:
+                    source_error = "No se pudo leer la carpeta de imágenes generadas en Drive."
+                snapshot(engine,index,checkpoint,images=True)
+            else:
+                snapshot(engine,index,checkpoint)
+            rows = image_rows(index,job,galleries,source_error,checkpoint)
             queue.checkpoint(job["id"],owner,message="Comparando el inventario validado",progress=40)
             if applying:
-                apply_selection(index,engine,job,checkpoint,counts)
+                apply_selection(index,engine,job,checkpoint,counts,rows,galleries)
             else:
                 page, batch = 0,[]
-                for number,row in enumerate(index.rows(),1):
+                image_counts = Counter()
+                for number,row in enumerate(rows,1):
                     if number>LIMIT:
                         raise ValueError("El catálogo combinado supera el límite de 20 000 registros.")
                     checkpoint()
                     counts[row["category"]] += 1
+                    if row.get("image_state"):
+                        image_counts[row["image_state"]] += 1
+                        if row["image_state"]=="update":
+                            image_counts["variation_update" if row["parent"] else "product_update"] += 1
                     batch.append(row)
                     if len(batch)==PAGE:
                         connection().setex(page_key(job["id"],page),TTL,json.dumps(batch))
@@ -102,28 +160,29 @@ def process(job, owner):
                 if batch:
                     connection().setex(page_key(job["id"],page),TTL,json.dumps(batch))
                     page += 1
-                queue.checkpoint(job["id"],owner,updates={"pages":page,"counts":dict(counts)},progress=99)
+                queue.checkpoint(job["id"],owner,updates={"pages":page,"counts":dict(counts),"image_counts":dict(image_counts)},progress=99)
     return True
 
 
-def apply_selection(index, engine, job, checkpoint, counts):
+def apply_selection(index, engine, job, checkpoint, counts, rows, galleries):
     payload = job["payload"]
     dbi = index.db
-    dbi.execute("CREATE TABLE approved(key TEXT PRIMARY KEY, data TEXT)")
+    dbi.execute("CREATE TABLE approved(key TEXT PRIMARY KEY, data TEXT, remote INTEGER)")
+    dbi.execute("CREATE INDEX approved_remote ON approved(remote)")
     selected = set(payload["keys"])
     for page in range(payload["pages"]):
         checkpoint()
         for row in read_page(payload["preview"],page):
             if row["category"] in ELIGIBLE and (payload["all"] or row["key"] in selected or
                     (payload.get("publications") and row["category"] in {"missing","publish"})):
-                dbi.execute("INSERT INTO approved VALUES(?,?)",(row["key"],json.dumps(row)))
+                dbi.execute("INSERT INTO approved VALUES(?,?,?)",(row["key"],json.dumps(row),row["remote"]))
                 selected.discard(row["key"])
     if selected:
         raise ValueError("La selección no pertenece a esta vista previa.")
     # Complete both inventories and verify every preview page before the first change.
     dbi.execute("CREATE TABLE created(id INTEGER PRIMARY KEY)")
     dbi.execute("CREATE TABLE current(key TEXT PRIMARY KEY)")
-    for row in index.rows():
+    for row in rows:
         checkpoint()
         if row["category"] in ELIGIBLE:
             dbi.execute("INSERT INTO current VALUES(?)",(row["key"],))
@@ -136,15 +195,10 @@ def apply_selection(index, engine, job, checkpoint, counts):
         row = json.loads(data)
         outcome = "changed" if current else "stale"
         if current:
-            checkpoint(True)
             if row["category"]=="missing":
                 if not loaded and not source_error:
                     try:
-                        from .accounts import load
-                        with transaction() as db:
-                            value = load(db,job["tenant_id"],job["actor"])
-                        value.update(email=job["actor"],platform_tenant=job["tenant_id"])
-                        engine.load(value,include_images=True)
+                        engine.load(account(job),include_images=True)
                         loaded = True
                     except Exception as exc:
                         source_error = "No se pudo preparar Sheets y Drive (" + type(exc).__name__ + "). Revisa la conexión para publicar."
@@ -158,16 +212,33 @@ def apply_selection(index, engine, job, checkpoint, counts):
                             raise
                         from .woocommerce_export import safe_error
                         outcome,row["detail"] = "skipped",safe_error(exc)[:240]
-            else:
+            elif row["category"] in {"publish","remove"}:
                 outcome = set_remote_status(engine,row,job)
+            if row.get("image_state")=="update" and outcome in {"published_remote","changed"}:
+                def guard():
+                    require_role({"email":job["actor"]},"admin")
+                    queue.checkpoint(job["id"],job["_owner"],updates={"in_flight":{"sku":row["sku"],"remote":row["remote"]}})
+                with transaction() as db:
+                    version = db.scalar(select(Product.version).where(Product.id==row["local"],
+                        Product.tenant_id==job["tenant_id"],Product.status.notin_(["archived","deleted"])))
+                try:
+                    image_outcome = galleries.apply(row,guard) if version==row["version"] else "stale"
+                except queue.JobCancelled:
+                    raise
+                except Exception as exc:
+                    # Let cancellation / loss of the lease propagate before another write.
+                    checkpoint(True)
+                    from .woocommerce_export import safe_error
+                    image_outcome = "image_failed"
+                    row["detail"] = safe_error(exc)[:240]
+                if outcome=="published_remote":
+                    row["published"] = True
+                outcome = image_outcome
         batch.append((row,outcome))
-        if len(batch)>=PAGE or current:
-            save_results(batch,job,counts)
+        if len(batch)>=PAGE or (current and outcome not in {"stale","skipped"}):
+            save_results(batch,job,counts,total)
             batch.clear()
-            if total and not current:
-                queue.checkpoint(job["id"],job["_owner"],progress=40+int(59*sum(counts.values())/total),
-                                 updates={"counts":dict(counts)})
-    save_results(batch,job,counts)
+    save_results(batch,job,counts,total)
     queue.checkpoint(job["id"],job["_owner"],updates={"counts":dict(counts)},progress=99)
 
 
@@ -305,15 +376,16 @@ def set_remote_status(engine,row,job):
         return "uncertain"
 
 
-def save_results(batch,job,counts):
+def save_results(batch,job,counts,total):
     if not batch:
         return
     with transaction() as db:
         for row,outcome in batch:
             category = row["category"]
             audit(db,job["tenant_id"],job["actor"],"woocommerce.reconcile.item",row["local"],
-                  after={"job":job["id"],"sku":row["sku"],"category":category,"remote":row["remote"],"detail":row.get("detail")},
+                  after={"job":job["id"],"sku":row["sku"],"category":category,"remote":row["remote"],"detail":row.get("detail"),"published":row.get("published",False),"image_state":row.get("image_state")},
                   result=outcome)
             counts[outcome] += 1
     if batch:
-        queue.checkpoint(job["id"],job["_owner"],updates={"in_flight":None,"counts":dict(counts)})
+        queue.checkpoint(job["id"],job["_owner"],updates={"in_flight":None,"counts":dict(counts)},
+                         progress=40+int(59*sum(counts.values())/max(1,total)))

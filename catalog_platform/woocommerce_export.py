@@ -153,7 +153,7 @@ def index_images(client, root):
         raise ValueError("La carpeta de imágenes configurada debe ser imagenes_generadas.")
     from drive_service import DriveService
     return [item for item in DriveService(client, root).list(root,
-        "mimeType contains 'image/'", fields="id,name,mimeType,size,parents,trashed", limit=20000)
+        "mimeType contains 'image/'", fields="id,name,mimeType,size,parents,trashed,sha256Checksum,modifiedTime", limit=20000)
         if root in item.get("parents", []) and not item.get("trashed")
         and item.get("mimeType", "").startswith("image/")
         and publishable_image(item["name"])]

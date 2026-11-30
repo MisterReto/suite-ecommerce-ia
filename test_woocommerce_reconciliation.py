@@ -184,8 +184,8 @@ def test_preview_apply_retry_and_admin_scope(tmp_path,monkeypatch):
     with pytest.raises(HTTPException) as old:
         api.apply(old_preview_id,api.Approval(confirm=True,all=True),admin)
     assert old.value.status_code==404 and not shop.writes
-    preview=api.preview(admin)
-    assert api.preview(admin)["id"]==preview["id"]
+    preview=api.preview(admin,sync_images=False)
+    assert api.preview(admin,sync_images=False)["id"]==preview["id"]
     run(preview)
     scanned=api.details(preview["id"],0,admin)
     assert scanned["counts"]=={"publish":1,"remove":304}
@@ -199,21 +199,21 @@ def test_preview_apply_retry_and_admin_scope(tmp_path,monkeypatch):
     assert api.apply(preview["id"],approved,admin)["id"]==applied["id"]
     assert api.details(applied["id"],0,admin)["counts"]=={"published_remote":1,"drafted":2}
     assert api.latest(admin)["last_sync"]
-    again=api.preview(admin)
+    again=api.preview(admin,sync_images=False)
     run(again)
     assert api.details(again["id"],0,admin)["counts"]=={"match":1,"retired":2,"remove":302}
     with transaction() as db:
         assert db.scalar(select(Product.status).where(Product.sku=="1"))=="pending"
     with transaction() as db:
         db.add(Product(tenant_id=tenant,sku="sin-hoja",name="Sin hoja"))
-    pub=api.preview(admin)
+    pub=api.preview(admin,sync_images=False)
     run(pub)
     writes=len(shop.writes)
     only=api.apply(pub["id"],api.Approval(confirm=True,publications=True),admin)
     run(only)
     assert api.details(only["id"],0,admin)["counts"]=={"skipped":1}
     assert len(shop.writes)==writes
-    cancelled=api.preview(admin)
+    cancelled=api.preview(admin,sync_images=False)
     assert api.cancel(cancelled["id"],admin)["status"]=="cancelled"
     assert rec.queue.claim("test",cancelled["id"]) is None
     # Losing a lease during apply requires a fresh preview, including after some successful writes.
@@ -224,3 +224,136 @@ def test_preview_apply_retry_and_admin_scope(tmp_path,monkeypatch):
         db.flush()
         rec.queue.recover_expired(db,lost.id)
         assert lost.status=="failed" and lost.lease_owner is None
+
+
+    # Default image review includes drafts and keeps apply bound to the reviewed SKU.
+    import sys
+    monkeypatch.setattr(rec,"account",lambda job:{})
+    runtime = SimpleNamespace(_get_drive_service=lambda _:SimpleNamespace(close=lambda:None))
+    monkeypatch.setitem(sys.modules,"studio_api",SimpleNamespace(runtime=runtime))
+    class Galleries:
+        def __init__(self,*args,**kwargs):
+            pass
+        def close(self):
+            pass
+        def plan(self,row):
+            row.update(before_images=[],app_images=[{"name":"1_1.jpg","id":"drive","hash":"v1"}])
+            return "update"
+        def apply(self,row,guard):
+            guard()
+            assert row["remote"]==1
+            return "images_updated"
+    monkeypatch.setattr(rec,"GallerySync",Galleries)
+    shop.items[0]["status"]="draft"
+    targeted=api.preview(admin,retry_sku="1")
+    run(targeted)
+    reviewed=api.details(targeted["id"],0,admin)
+    assert reviewed["counts"]=={"publish":1}
+    assert reviewed["image_counts"]["product_update"]==1
+    assert reviewed["rows"][0]["app_images"]==["1_1.jpg"]
+    applied=api.apply(targeted["id"],api.Approval(confirm=True,keys=[reviewed["rows"][0]["key"]]),admin)
+    run(applied)
+    result=api.details(applied["id"],0,admin)
+    assert result["counts"]=={"images_updated":1} and result["rows"][0]["published"]
+    assert shop.items[0]["status"]=="publish"
+
+
+@pytest.mark.parametrize("variation", [False,True])
+def test_regenerated_gallery_retry_and_no_unrelated_changes(tmp_path,monkeypatch,store,variation):
+    import hashlib
+    import io
+    import json
+    from PIL import Image
+    from catalog_platform import reconciliation_images as images
+
+    # Exact same Drive IDs/names on regeneration. Input order differs from gallery order.
+    def png(color):
+        buf = io.BytesIO()
+        Image.new("RGB",(3,3),color).save(buf,format="PNG")
+        return buf.getvalue()
+    data = {"drive1":png("red"),"drive2":png("blue"),"other":png("green")}
+    def metadata(fid,name):
+        return {"id":fid,"name":name,"mimeType":"image/png","size":str(len(data[fid])),
+                "sha256Checksum":hashlib.sha256(data[fid]).hexdigest()}
+    files = [metadata("drive2","S1_2.png"),metadata("other","S12_1.png"),metadata("drive1","S1_1.png")]
+    monkeypatch.setattr(images,"index_images",lambda *args:files)
+    class Downloader:
+        def __init__(self,stream,request,chunksize):
+            self.stream,self.fid = stream,request
+        def next_chunk(self,num_retries):
+            self.stream.write(data[self.fid])
+            return None,True
+    monkeypatch.setattr(images,"MediaIoBaseDownload",Downloader)
+    drive = SimpleNamespace(files=lambda:SimpleNamespace(get_media=lambda fileId,supportsAllDrives:fileId))
+    engine = rec.Exporter(write=True)
+    origin = engine.ns["URL"]
+    attachments = {}
+    uploads,puts = [],[]
+    class WP:
+        def get(self,url,params,timeout):
+            return [x for x in attachments.values() if x["slug"]==params["slug"]]
+        def post(self,url,params,data,headers,timeout):
+            content_hash = hashlib.sha256(data.read()).hexdigest()
+            slug = "rincon-"+content_hash
+            assert slug==params["slug"]
+            mid = len(attachments)+50
+            attachments[mid]={"id":mid,"slug":slug,"media_type":"image","source_url":origin+"/wp-content/uploads/"+slug+".png"}
+            uploads.append(mid)
+            if len(uploads)==1:
+                raise ConnectionError("Respuesta perdida después de crear el adjunto")
+            return attachments[mid]
+    engine.ns.update(wordpress_session=WP,comprobar_respuesta=lambda response,_:response)
+    field = "image" if variation else "images"
+    old = {"id":4,"src":origin+"/wp-content/uploads/rincon-"+"a"*64+".png"}
+    kind,parent = ("variation",7) if variation else ("simple",0)
+    endpoint = "products/7/variations/8" if variation else "products/8"
+    item = {**product(8,"S1",kind,parent),field:old if variation else [old],"price":"20","attributes":[{"id":4}]}
+    def wc(method,path,data=None,params=None):
+        assert path==endpoint
+        if method=="PUT":
+            assert list(data)==[field]
+            puts.append(data)
+            ids = [data[field]] if variation else data[field]
+            refs = [{"id":i["id"],"src":attachments[i["id"]]["source_url"]} for i in ids]
+            item[field] = refs[0] if variation else refs
+        return item.copy()
+    engine.ns["wc"] = wc
+    row = {"remote":8,"sku":"S1","remote_sku":"s1","parent":parent,"kind":kind}
+    def worker(name):
+        idx = CatalogIndex(tmp_path/name)
+        idx.db.execute("CREATE TABLE galleries(remote INTEGER PRIMARY KEY,images TEXT)")
+        idx.db.execute("INSERT INTO galleries VALUES(8,?)",(json.dumps(images.remote_gallery(item,variation)),))
+        return images.GallerySync(engine,drive,idx.db,lambda:None)
+    try:
+        first = worker("preview")
+        assert first.plan(row)=="update"
+        assert not puts and not uploads
+        with pytest.raises(ConnectionError):
+            first.apply(row,lambda:None)
+        assert not puts and item[field]==(old if variation else [old])
+        first.db.close()
+        second = worker("retry")
+        assert second.plan(row)=="update"
+        assert second.apply(row,lambda:None)=="images_updated"
+        assert len(uploads)==(1 if variation else 2) and len(puts)==1
+        assert [f["name"] for f in row["app_images"]]==(["S1_1.png"] if variation else ["S1_1.png","S1_2.png"])
+        assert item["price"]=="20" and item["attributes"]==[{"id":4}]
+        second.db.close()
+        repeated = worker("again")
+        assert repeated.plan(row)=="identical"
+        repeated.db.close()
+        data["drive1"]=png("yellow")
+        files[-1]=metadata("drive1","S1_1.png")
+        regenerated = worker("regen")
+        assert regenerated.plan(row)=="update"
+        assert regenerated.apply(row,lambda:None)=="images_updated"
+        assert len(uploads)==(2 if variation else 3)
+        regenerated.db.close()
+        files.clear()
+        missing = worker("empty")
+        with pytest.raises(ValueError,match="galería válida"):
+            missing.plan(row)
+        assert len(puts)==2
+        missing.db.close()
+    finally:
+        engine.close()
