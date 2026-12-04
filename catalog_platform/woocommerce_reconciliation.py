@@ -15,6 +15,7 @@ from .catalog import audit
 from .database import transaction
 from .models import AuditLog, GenerationJob, Product
 from .reconciliation_index import CatalogIndex, family_digest, norm
+from .reconciliation_fields import ProductFields
 from .reconciliation_images import GallerySync
 from .reconciliation_store import pages, snapshot, LIMIT, PAGE
 from .redis_broker import connection
@@ -22,7 +23,7 @@ from .security import require_role
 from .woocommerce_export import Exporter, store_url
 
 KIND = "wc_reconcile"
-ELIGIBLE = {"missing","publish","remove","image_product","image_variation"}
+ELIGIBLE = {"missing","publish","remove","image_product","image_variation","product_data"}
 TTL = 3600
 
 
@@ -30,14 +31,19 @@ def stream(db, query):
     return db.execute(query.execution_options(yield_per=128))
 
 
-def local_snapshot(index, tenant):
+def local_snapshot(index, tenant, fields=False):
     dbi = index.db
     with transaction() as db:
         if db.bind.dialect.name == "postgresql":
             db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         # Legacy external IDs lack a store origin. Match against the current catalog by SKU/barcode and hierarchy.
+        extra = (Product.price,Product.long_description,Product.short_description,Product.category,Product.subcategory) if fields else ()
+        if fields:
+            dbi.execute("CREATE TABLE local_fields(id TEXT PRIMARY KEY,data TEXT)")
         for p in stream(db,select(Product.id,Product.sku,Product.barcode,Product.product_type,
-            Product.parent_id,Product.status,Product.version).where(Product.tenant_id==tenant)):
+            Product.parent_id,Product.status,Product.version,*extra).where(Product.tenant_id==tenant)):
+            if fields:
+                dbi.execute("INSERT INTO local_fields VALUES(?,?)",(p.id,json.dumps(list(p[-5:]))))
             kind = "variation" if p.parent_id or p.product_type in {"variant","variation"} else p.product_type
             dbi.execute("INSERT INTO local VALUES(?,?,?,?,?,?,?,?)",(p.id,norm(p.sku),norm(p.barcode),
                 kind,p.parent_id,p.status,p.version,p.sku))
@@ -60,6 +66,8 @@ def read_page(run,page):
 
 def result_view(row):
     result = {k:row[k] for k in ("key","sku","category","remote_status","remote","kind")}
+    result["field_changes"] = {k:{"current":v["current"],"target":v["target"]} for k,v in row.get("field_changes",{}).items()}
+    result["field_warning"] = row.get("field_warning")
     result.update(image_state=row.get("image_state"), detail=row.get("detail"),
                   current_images=[i["src"] for i in row.get("before_images",[])],
                   app_images=[i["name"] for i in row.get("app_images",[])])
@@ -74,7 +82,7 @@ def account(job):
     return value
 
 
-def image_rows(index, job, galleries, source_error, check):
+def image_rows(index, job, galleries, source_error, check, product_fields=None):
     for row in index.rows():
         check()
         if job["payload"].get("preview") and row["remote"] and not index.db.execute(
@@ -84,6 +92,7 @@ def image_rows(index, job, galleries, source_error, check):
                 {norm(row["sku"]),norm(row.get("parent_sku"))}
                 or row["category"] not in {"match","publish","missing","remove"}):
             continue
+        changes = product_fields.plan(row) if product_fields and row["category"] in {"match","publish"} else {}
         if job["payload"].get("sync_images") and row["category"] in {"match","publish"}:
             try:
                 if source_error:
@@ -97,6 +106,11 @@ def image_rows(index, job, galleries, source_error, check):
                 row["category"] = ("image_variation" if row["parent"] else "image_product") if state=="update" else state
             row["key"] = hashlib.sha256(json.dumps([row["key"],state,row.get("app_images"),row.get("before_images"),row.get("before_hashes")],
                 sort_keys=True).encode()).hexdigest()
+        if changes:
+            row["field_changes"] = changes
+            if row["category"] in {"match","identical","image_skipped"}:
+                row["category"] = "product_data"
+            row["key"] = hashlib.sha256(json.dumps([row["key"],changes],sort_keys=True).encode()).hexdigest()
         yield row
 
 
@@ -123,7 +137,8 @@ def process(job, owner):
     with tempfile.TemporaryDirectory() as work, closing(Exporter(write=applying)) as engine:
         index = CatalogIndex(Path(work)/"catalog.db")
         with closing(index.db), ExitStack() as clients:
-            local_snapshot(index,job["tenant_id"])
+            product_fields = ProductFields(index.db,engine) if payload.get("sync_fields") else None
+            local_snapshot(index,job["tenant_id"],bool(product_fields))
             galleries = source_error = None
             if payload.get("sync_images"):
                 try:
@@ -134,21 +149,22 @@ def process(job, owner):
                     clients.callback(galleries.close)
                 except Exception:
                     source_error = "No se pudo leer la carpeta de imágenes generadas en Drive."
-                snapshot(engine,index,checkpoint,images=True)
-            else:
-                snapshot(engine,index,checkpoint)
-            rows = image_rows(index,job,galleries,source_error,checkpoint)
+            snapshot(engine,index,checkpoint,images=bool(payload.get("sync_images")),product_fields=product_fields)
+            rows = image_rows(index,job,galleries,source_error,checkpoint,product_fields)
             queue.checkpoint(job["id"],owner,message="Comparando el inventario validado",progress=40)
             if applying:
-                apply_selection(index,engine,job,checkpoint,counts,rows,galleries)
+                apply_selection(index,engine,job,checkpoint,counts,rows,galleries,product_fields)
             else:
                 page, batch = 0,[]
+                field_products = 0
                 image_counts = Counter()
                 for number,row in enumerate(rows,1):
                     if number>LIMIT:
                         raise ValueError("El catálogo combinado supera el límite de 20 000 registros.")
                     checkpoint()
                     counts[row["category"]] += 1
+                    if row.get("field_changes"):
+                        field_products += 1
                     if row.get("image_state"):
                         image_counts[row["image_state"]] += 1
                         if row["image_state"]=="update":
@@ -160,11 +176,11 @@ def process(job, owner):
                 if batch:
                     connection().setex(page_key(job["id"],page),TTL,json.dumps(batch))
                     page += 1
-                queue.checkpoint(job["id"],owner,updates={"pages":page,"counts":dict(counts),"image_counts":dict(image_counts)},progress=99)
+                queue.checkpoint(job["id"],owner,updates={"pages":page,"counts":dict(counts),"image_counts":dict(image_counts),"field_products":field_products},progress=99)
     return True
 
 
-def apply_selection(index, engine, job, checkpoint, counts, rows, galleries):
+def apply_selection(index, engine, job, checkpoint, counts, rows, galleries, product_fields):
     payload = job["payload"]
     dbi = index.db
     dbi.execute("CREATE TABLE approved(key TEXT PRIMARY KEY, data TEXT, remote INTEGER)")
@@ -214,26 +230,32 @@ def apply_selection(index, engine, job, checkpoint, counts, rows, galleries):
                         outcome,row["detail"] = "skipped",safe_error(exc)[:240]
             elif row["category"] in {"publish","remove"}:
                 outcome = set_remote_status(engine,row,job)
-            if row.get("image_state")=="update" and outcome in {"published_remote","changed"}:
+            if (row.get("field_changes") or row.get("image_state")=="update") and outcome in {"published_remote","changed"}:
                 def guard():
                     require_role({"email":job["actor"]},"admin")
                     queue.checkpoint(job["id"],job["_owner"],updates={"in_flight":{"sku":row["sku"],"remote":row["remote"]}})
                 with transaction() as db:
                     version = db.scalar(select(Product.version).where(Product.id==row["local"],
                         Product.tenant_id==job["tenant_id"],Product.status.notin_(["archived","deleted"])))
+                if outcome=="published_remote":
+                    row["published"] = True
+                if version!=row["version"]:
+                    outcome = "stale"
                 try:
-                    image_outcome = galleries.apply(row,guard) if version==row["version"] else "stale"
+                    if row.get("field_changes") and outcome!="stale":
+                        outcome = product_fields.apply(row,guard)
+                        row["fields_updated"] = outcome=="fields_updated"
+                    if row.get("image_state")=="update" and outcome!="stale":
+                        outcome = galleries.apply(row,guard)
                 except queue.JobCancelled:
                     raise
                 except Exception as exc:
                     # Let cancellation / loss of the lease propagate before another write.
                     checkpoint(True)
                     from .woocommerce_export import safe_error
-                    image_outcome = "image_failed"
+                    outcome = "fields_failed" if row.get("field_changes") and not row.get("fields_updated") else "image_failed"
                     row["detail"] = safe_error(exc)[:240]
-                if outcome=="published_remote":
-                    row["published"] = True
-                outcome = image_outcome
+
         batch.append((row,outcome))
         if len(batch)>=PAGE or (current and outcome not in {"stale","skipped"}):
             save_results(batch,job,counts,total)
@@ -383,7 +405,7 @@ def save_results(batch,job,counts,total):
         for row,outcome in batch:
             category = row["category"]
             audit(db,job["tenant_id"],job["actor"],"woocommerce.reconcile.item",row["local"],
-                  after={"job":job["id"],"sku":row["sku"],"category":category,"remote":row["remote"],"detail":row.get("detail"),"published":row.get("published",False),"image_state":row.get("image_state")},
+                  after={"job":job["id"],"sku":row["sku"],"category":category,"remote":row["remote"],"detail":row.get("detail"),"fields_updated":list(row["field_changes"]) if row.get("fields_updated") else [],"published":row.get("published",False),"image_state":row.get("image_state")},
                   result=outcome)
             counts[outcome] += 1
     if batch:

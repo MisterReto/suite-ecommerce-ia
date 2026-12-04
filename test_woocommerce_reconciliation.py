@@ -257,6 +257,37 @@ def test_preview_apply_retry_and_admin_scope(tmp_path,monkeypatch):
     assert result["counts"]=={"images_updated":1} and result["rows"][0]["published"]
     assert shop.items[0]["status"]=="publish"
 
+    # Existing SKU: the ordinary confirmation route carries only reviewed data.
+    shop.items[0].update(regular_price="9.99",sale_price="",description="Original",short_description="",categories=[])
+    shop.ns.update(precio=lambda v:format(v,".2f"),TERMINOS={})
+    def wc(method,path,data=None,params=None):
+        assert path=="products/1"
+        if method=="PUT":
+            assert data=={"regular_price":"18.00","description":"Descripción nueva"}
+            shop.writes.append(("1",dict(data)))
+            shop.items[0].update(data)
+        return shop.items[0].copy()
+    shop.ns["wc"]=wc
+    with transaction() as db:
+        local=db.scalar(select(Product).where(Product.sku=="1"))
+        local.price=18
+        local.long_description="Descripción nueva"
+    def field_preview():
+        preview=api.preview(admin,sync_images=False,sync_fields=True,retry_sku="1")
+        run(preview)
+        return api.details(preview["id"],0,admin)
+    reviewed=field_preview()
+    assert reviewed["field_products"]==1 and reviewed["rows"][0]["category"]=="product_data"
+    assert reviewed["rows"][0]["field_changes"]["regular_price"]=={"current":"9.99","target":"18.00"}
+    shop.items[0]["description"]="Cambio externo"
+    def apply_first(review):
+        approved=api.apply(review["id"],api.Approval(confirm=True,keys=[review["rows"][0]["key"]]),admin)
+        run(approved)
+        return api.details(approved["id"],0,admin)
+    assert apply_first(reviewed)["counts"]=={"stale":1}
+    assert apply_first(field_preview())["counts"]=={"fields_updated":1}
+    assert field_preview()["counts"]=={"match":1}
+
 
 @pytest.mark.parametrize("variation", [False,True])
 def test_regenerated_gallery_retry_and_no_unrelated_changes(tmp_path,monkeypatch,store,variation):
