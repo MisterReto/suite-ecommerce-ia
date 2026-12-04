@@ -34,6 +34,7 @@ def describe(job):
     return {"id":job.id,"status":job.status,"progress":job.progress,"message":job.message,
             "store":job.payload.get("store"),"mode":"apply" if job.payload.get("preview") else "preview",
             "counts":job.payload.get("counts",{}),"sync_images":job.payload.get("sync_images",False),
+            "field_products":job.payload.get("field_products",0),"sync_fields":job.payload.get("sync_fields",False),
             "image_counts":job.payload.get("image_counts",{}),"pages":job.payload.get("pages",0),
             "finished_at":job.finished_at}
 
@@ -45,7 +46,7 @@ def find(db,value,job_id):
     return job
 
 
-def enqueue(value,preview=None,approval=None,sync_images=True,retry_sku=""):
+def enqueue(value,preview=None,approval=None,sync_images=True,retry_sku="",sync_fields=False):
     admin(value)
     status = connection_status()
     if not status["configured"]:
@@ -60,17 +61,17 @@ def enqueue(value,preview=None,approval=None,sync_images=True,retry_sku=""):
         active = db.scalar(select(GenerationJob).where(GenerationJob.kind==KIND,
             GenerationJob.payload["store"].as_string()==origin,GenerationJob.status.in_(ACTIVE)).limit(1))
         if active:
-            if active.tenant_id==tenant and not preview and not active.payload.get("preview") and active.payload.get("sync_images")==sync_images and active.payload.get("retry_sku","")==retry_sku:
+            if active.tenant_id==tenant and not preview and not active.payload.get("preview") and active.payload.get("sync_images")==sync_images and active.payload.get("retry_sku","")==retry_sku and active.payload.get("sync_fields",False)==sync_fields:
                 return describe(active)
             raise HTTPException(409,"Ya hay una sincronización en curso para esta tienda.")
-        payload = {"store":origin,"direction":"app_to_store","sync_images":sync_images,"retry_sku":retry_sku}
+        payload = {"store":origin,"direction":"app_to_store","sync_images":sync_images,"retry_sku":retry_sku,"sync_fields":sync_fields}
         if preview:
             source = find(db,value,preview)
             if source.payload.get("direction")!="app_to_store" or source.status!="completed" or source.payload.get("preview"):
                 raise HTTPException(409,"Se requiere una vista previa terminada.")
             if not approval.confirm or sum((approval.all,approval.publications,bool(approval.keys)))!=1:
                 raise HTTPException(422,"Confirma la selección o todos los cambios elegibles.")
-            payload.update(sync_images=source.payload.get("sync_images",False),retry_sku=source.payload.get("retry_sku",""),preview=preview,pages=source.payload["pages"],all=approval.all,publications=approval.publications,keys=sorted(set(approval.keys)))
+            payload.update(sync_fields=source.payload.get("sync_fields",False),sync_images=source.payload.get("sync_images",False),retry_sku=source.payload.get("retry_sku",""),preview=preview,pages=source.payload["pages"],all=approval.all,publications=approval.publications,keys=sorted(set(approval.keys)))
             previous = db.scalar(scoped(value).where(GenerationJob.payload["preview"].as_string()==preview)
                                  .order_by(GenerationJob.created_at.desc()).limit(1))
             if previous:
@@ -92,10 +93,10 @@ def enqueue(value,preview=None,approval=None,sync_images=True,retry_sku=""):
 
 
 @router.post("",status_code=202)
-def preview(value=Depends(context), sync_images:bool=True, retry_sku:str=""):
+def preview(value=Depends(context), sync_images:bool=True, retry_sku:str="", sync_fields:bool=False):
     if len(retry_sku)>255:
         raise HTTPException(422,"SKU inválido.")
-    return enqueue(value,sync_images=sync_images,retry_sku=retry_sku.strip())
+    return enqueue(value,sync_images=sync_images,retry_sku=retry_sku.strip(),sync_fields=sync_fields)
 
 
 @router.get("")
@@ -137,7 +138,7 @@ def details(job_id:str,page:int=Query(0,ge=0,le=10000),value=Depends(context)):
             rows = db.execute(select(AuditLog.after,AuditLog.result).where(AuditLog.tenant_id==job.tenant_id,
                 AuditLog.action=="woocommerce.reconcile.item",AuditLog.after["job"].as_string()==job_id)
                 .order_by(AuditLog.created_at,AuditLog.id).offset(page*50).limit(51)).all()
-            return {**summary,"rows":[{"sku":item["sku"],"category":item["category"],"remote":item.get("remote"),"detail":item.get("detail"),"outcome":outcome,"published":item.get("published"),"image_state":item.get("image_state")}
+            return {**summary,"rows":[{"sku":item["sku"],"category":item["category"],"remote":item.get("remote"),"detail":item.get("detail"),"outcome":outcome,"fields_updated":item.get("fields_updated",[]),"published":item.get("published"),"image_state":item.get("image_state")}
                                       for item,outcome in rows[:50]],"more":len(rows)>50}
     rows = []
     if summary["status"]=="completed" and page<summary["pages"]:
