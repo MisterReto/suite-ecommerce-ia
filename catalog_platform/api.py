@@ -636,10 +636,11 @@ def image_unit(model):
     import math
 
     configured = os.getenv("AI_ESTIMATED_IMAGE_USD")
-    if not configured and model != "gemini-3.1-flash-image":
+    defaults = {"gemini-nano-banana-2.1": "0.0336", "gemini-3.1-flash-image": "0.067"}
+    if not configured and model not in defaults:
         return None
     try:
-        value = float(configured or "0.067")
+        value = float(configured or defaults[model])
     except ValueError:
         raise RuntimeError(
             "AI_ESTIMATED_IMAGE_USD debe ser una tarifa válida."

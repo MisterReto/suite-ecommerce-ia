@@ -51,7 +51,7 @@ def field_update(**values):
 # 0. CONFIGURACIÓN INICIAL (variables de entorno / secretos)
 # ==========================================
 MODELO_TEXTO = os.environ.get("GEMINI_TEXT_MODEL", "gemini-2.5-flash")
-MODELO_IMAGEN = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image")
+MODELO_IMAGEN = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1")
 MAX_INTENTOS_IMAGEN = max(1, min(3, int(os.getenv("GEMINI_IMAGE_ATTEMPTS", "1"))))
 PUNTUACION_MINIMA_QA = 90
 

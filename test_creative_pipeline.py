@@ -103,3 +103,16 @@ def test_empty_provider_result_has_actionable_error_without_retry(tmp_path):
     with pytest.raises(ValueError, match="no devolvió una imagen"):
         creative.generate(client, [str(path)], "Scene", "1_hd")
     client.models.generate_content.assert_called_once()
+
+
+def test_editorial_direction_and_pack_first_hero_leave_hd_unchanged():
+    lifestyle = creative.image_contents([], "Specific scene", "2_uso")[-1]
+    commercial = creative.image_contents([], "Specific studio brief", "3_comercial")[-1]
+    hd = creative.image_contents([], "Existing HD prompt", "1_hd")[-1]
+    assert "one visible adult" in lifestyle and "soft side window light" in lifestyle
+    assert "Specific studio brief" in commercial and "largest, sharpest" in commercial
+    assert "exactly one restrained photographic accent" in commercial
+    assert hd == (creative.FIDELITY
+                  + "Pure white #FFFFFF seamless catalog background, full product centered, only subtle contact shadow; no people or props."
+                  + "\nCREATIVE DIRECTION:\nExisting HD prompt")
+    assert creative.fallback_brief({})["direction_version"] == creative.CREATIVE_DIRECTION_VERSION

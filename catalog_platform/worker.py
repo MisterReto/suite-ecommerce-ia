@@ -68,7 +68,7 @@ def record_usage(job_id, api_key, initial):
 def generation(job, value, drive):
     from studio_api import runtime, asset, file_path
     from image_generation_service import ImageGenerationService
-    from creative_pipeline import load_style_examples, plan_key
+    from creative_pipeline import load_style_examples, plan_key, CREATIVE_DIRECTION_VERSION
 
     service = ImageGenerationService()
     if job["model"] != service.provider.model:
@@ -107,7 +107,7 @@ def generation(job, value, drive):
             "history": payload.get("history", []),
         }
     if any(slot != "1_hd" for slot in payload["slots"]):
-        if payload.get("brief"):
+        if (payload.get("brief") or {}).get("direction_version") == CREATIVE_DIRECTION_VERSION:
             paths, _ = load_style_examples(runtime, value)
             current.update(brief=payload["brief"], brief_key=plan_key(p, paths))
         payload["in_flight"] = {"operation": "creative_plan"}

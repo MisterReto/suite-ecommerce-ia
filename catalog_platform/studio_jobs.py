@@ -142,7 +142,7 @@ def enqueue_capture(value, current, slots, data, corrections=()):
 # candidato.
 def process_capture(job, value, drive, owner):
     from studio_api import runtime, asset, file_path
-    from creative_pipeline import IMAGE_MODEL, plan_key, load_style_examples
+    from creative_pipeline import IMAGE_MODEL, plan_key, load_style_examples, CREATIVE_DIRECTION_VERSION
     from image_generation_service import ImageGenerationService
     from .worker import download_reference, file_checksum, candidate_folder
     from PIL import Image
@@ -162,7 +162,7 @@ def process_capture(job, value, drive, owner):
             current["images"][slot] = {"raw_id": asset(value, path), "history": prior.get("history") or []}
     service = ImageGenerationService()
     if any(slot != "1_hd" for slot in payload["slots"]):
-        if payload.get("brief"):
+        if (payload.get("brief") or {}).get("direction_version") == CREATIVE_DIRECTION_VERSION:
             styles, _ = load_style_examples(runtime, value)
             current.update(brief=payload["brief"], brief_key=plan_key(current["product"], styles))
         payload["in_flight"] = {"operation": "creative_plan"}

@@ -35,7 +35,7 @@ Las credenciales de conexión y cifrado siguen configuradas en Render. No se tra
 | `GEMINI_CALLS_PER_DAY` | B | API + worker | Límite de llamadas por clave | No | Default del gateway | Sí si default sirve | Sí | Cambia límite al default existente |
 | `GEMINI_CALLS_PER_MINUTE` | B | API + worker | Rate limit del gateway | No | Default del gateway | Sí si default sirve | Sí | Cambia presión/esperas |
 | `GEMINI_IMAGE_ATTEMPTS` | B | API + worker | Intentos de imagen 1–3, default 1 | No | Default seguro | Sí si default sirve | Sí | Usa 1; afecta reintentos/coste |
-| `GEMINI_IMAGE_MODEL` | B | API + worker | Modelo imagen actual; default gemini-3.1-flash-image | No | Default o override actual | Solo si override coincide con default | Sí; mantener igualdad | Rechaza jobs que confirmaron otro modelo |
+| `GEMINI_IMAGE_MODEL` | B | API + worker | Modelo imagen actual; default gemini-nano-banana-2.1 | No | Default o override actual | Solo si override coincide con default | Sí; mantener igualdad | Rechaza jobs que confirmaron otro modelo |
 | `GEMINI_TEXT_MODEL` | B | API + worker | Modelo texto actual; default gemini-2.5-flash | No | Default o override actual | Solo si override coincide con default | Sí; mantener igualdad | Quitar override puede cambiar prompts/resultado |
 | `GENERATION_QUEUE_BACKEND` | B | API + worker | rq predeterminado en Dockerfiles | No | Sí en runtime; incluida en imagen | Sí del panel después de construir la imagen nueva | Override opcional | La imagen nueva conserva RQ; imágenes anteriores requieren la variable |
 | `GENERATION_REQUESTS_PER_MINUTE` | B | API | Límite de solicitudes de generación, default 12 | No | Default seguro | Sí si 12 sirve | Sí | Usa el default, protege peticiones repetidas |

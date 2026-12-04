@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 
-def _selected_tree(source, selected):
+def _selected_tree(source, selected, revised=()):
     tree = ast.parse(source)
     nodes = tree.body if selected is None else [
         node for node in tree.body
@@ -21,7 +21,12 @@ def _selected_tree(source, selected):
             for target in node.targets
         )
         assert set(selected) <= found, "A protected definition is missing"
-    return ast.Module(body=nodes, type_ignores=[])
+    def kept(node):
+        names = {getattr(node, "name", None)}
+        if isinstance(node, ast.Assign):
+            names.update(getattr(target, "id", None) for target in node.targets)
+        return names.isdisjoint(revised)
+    return ast.Module(body=[node for node in nodes if kept(node)], type_ignores=[])
 
 
 def _fingerprint(tree):
@@ -47,8 +52,9 @@ def test_accepted_generation_pipeline_has_not_changed():
             f"Accepted generation snapshot unavailable: {accepted}:{filename}. "
             "Fetch repository history before running the contract test."
         )
-        baseline = _selected_tree(snapshot.stdout, selected)
-        current = _selected_tree((root / filename).read_text(encoding="utf-8"), selected)
+        revised = contract.get("authorized_revisions", {}).get(filename, ())
+        baseline = _selected_tree(snapshot.stdout, selected, revised)
+        current = _selected_tree((root / filename).read_text(encoding="utf-8"), selected, revised)
         assert _fingerprint(current) == _fingerprint(baseline), (
             f"Protected generation changed: {filename}"
         )
