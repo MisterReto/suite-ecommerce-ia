@@ -227,7 +227,7 @@ jobs:
           assert app.NOMBRE_GOOGLE_SHEET == "inventario_completo"
           assert hasattr(app, "_convertir_inventario_importable")
           assert hasattr(app, "_validar_inventario_preparado")
-          assert app.MODELO_IMAGEN == "gemini-3.1-flash-image"
+          assert app.MODELO_IMAGEN == "gemini-nano-banana-2.1"
           assert any(getattr(route, "path", "") == "/api/generate" for route in service_entrypoint.fastapi_app.routes)
           print("Arranque FastAPI/Next.js canónico correcto.")
           PY
