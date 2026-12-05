@@ -5,11 +5,13 @@
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 from redis.exceptions import RedisError
+from rq import Worker
 from sqlalchemy.exc import SQLAlchemyError
 from pathlib import Path
 from . import redis_broker
@@ -28,6 +30,22 @@ def concurrency():
     return value
 
 
+def consumer_ready(pool):
+    """Confirm both queues have a consumer from this supervisor's process group."""
+    queues = {redis_broker.QUEUE_NAME, redis_broker.PUBLICATION_QUEUE_NAME}
+    for consumer in Worker.all(queue=redis_broker.rq_queue()):
+        if (consumer.hostname != socket.gethostname() or not consumer.pid
+                or consumer.get_state() not in {"idle", "busy"}
+                or not queues.issubset(consumer.queue_names())):
+            continue
+        try:
+            if os.getpgid(consumer.pid) == pool.pid:
+                return True
+        except ProcessLookupError:
+            continue
+    return False
+
+
 def supervise(pool, stopped, ready):
     next_beat = next_scan = 0.0
     idle_delay, failure_delay = 5, 5
@@ -43,10 +61,14 @@ def supervise(pool, stopped, ready):
                 next_scan = stamp + idle_delay
                 healthy = True
             if healthy and stamp >= next_beat:
-                redis_broker.connection().set(redis_broker.heartbeat_key(), "1", ex=90)
-                next_beat = stamp + 30
-                if ready is not None:
-                    ready.set()
+                if ready is not None and not consumer_ready(pool):
+                    ready.clear()
+                    next_beat = stamp + 5
+                else:
+                    redis_broker.connection().set(redis_broker.heartbeat_key(), "1", ex=90)
+                    next_beat = stamp + 30
+                    if ready is not None:
+                        ready.set()
                 failure_delay = 5
         except (SQLAlchemyError, RedisError):
             logging.warning("Mantenimiento pendiente; se reintentará.")

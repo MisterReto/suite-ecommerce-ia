@@ -3,8 +3,12 @@
 import io
 import re
 from pathlib import Path
+from google_auth_httplib2 import Request
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload, MediaFileUpload, MediaIoBaseUpload
+
+
+MAX_IMAGE_BYTES = 12_000_000
 
 
 class DriveService:
@@ -200,7 +204,7 @@ class DriveService:
         done = False
         while not done:
             _, done = fetch.next_chunk()
-            if stream.tell() > 12_000_000:
+            if stream.tell() > MAX_IMAGE_BYTES:
                 raise ValueError("La imagen supera 12 MB.")
 
     def download_to(self, file_id, destination):
@@ -221,6 +225,22 @@ class DriveService:
             raise ValueError("Archivo no autorizado.")
         return self.files().get(fileId=file_id, supportsAllDrives=True,
             fields="id,name,mimeType,size,parents,md5Checksum,appProperties,webViewLink").execute()
+
+    def image_request(self, file_id, *, refresh=False):
+        """Authorize streaming with the same Drive account and folder proof as download_to."""
+        if not self.owns(file_id):
+            raise PermissionError("Archivo no autorizado.")
+        info = self.files().get(fileId=file_id, supportsAllDrives=True,
+                                fields="size,md5Checksum,modifiedTime").execute()
+        media = self.files().get_media(fileId=file_id, supportsAllDrives=True)
+        auth = media.http
+        headers = {key.lower(): value for key, value in media.headers.items()}
+        headers["accept-encoding"] = "identity"
+        transport = Request(auth.http)
+        if refresh:
+            auth.credentials.refresh(transport)
+        auth.credentials.before_request(transport, media.method, media.uri, headers)
+        return media.uri, headers, info
 
     def find(self, name, folder=None):
         safe = name.replace("\\", "\\\\").replace("'", "\\'")
