@@ -48,7 +48,9 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
     const draftResult = {...draftPreview,id:"draft-result",mode:"apply",counts:{images_updated:1},
       rows:[{sku:draftSku,category:"image_product",remote:18,outcome:"images_updated"}]};
     let remaining = 2, batchSteps = 0;
-    let catalogRemoved = false, retainMedia = false;
+    let catalogRemoved = false, retainMedia = false, flakyCatalog = true;
+    let releaseOldSearch;
+    const catalogReads = [], importWrites = [], catalogPhotos = [];
     let jobList = ["studio_generation", "generation", "enrichment"].map((kind, index) => ({
       id: "queued-"+index, kind, actor: "test@example.test", product_id: null,
       status: "queued", progress: 0, message: "En cola", created_at: "2026-10-10T05:57:00Z", payload: {},
@@ -95,7 +97,9 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
           movement_types:["Entrada","Ajuste"],summary:{products:1,units:10,retail_value:350,low_stock:0,out_of_stock:0},
           rows:[{sku:product.sku,nombre_producto:product.name,Marca:product.brand,categorias:"Dulces",Existencias:10,precio:35,counted:false,variable_parent:false},
             {sku:"123456xxxxxxx",nombre_producto:"Portada de prueba",Existencias:0,precio:0,counted:false,variable_parent:true}]}});
-        if (operation === "history") return route.fulfill({json:{rows:[]}});
+        if (operation === "history") return route.fulfill({json:{rows:nativeWrites.some(w=>w.operation==="movement") ? [
+          {timestamp:"10:00",tipo:"Entrada",cantidad:2,stock_anterior:10,stock_nuevo:12,motivo:"Prueba de movimiento",referencia:"QA-MOV"}
+        ] : []}});
         if (operation === "sync") return route.fulfill({json:{ok:true,
           message:"Se sincronizó 1 producto con el catálogo de la app. 1 producto no se pudo sincronizar. Revisa las advertencias por producto.",
           result:{updated:1,failed:1,product_ids:[product.id],warnings:[
@@ -134,6 +138,16 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
         if (requests.length === 1) return route.abort("failed"); // response lost after acceptance
         return route.fulfill({ json: { job: { id: "accepted-once", status: "queued" } } });
       }
+      if (pathname === "/api/platform/import/sheets") return route.fulfill({json:{preview_id:"import-test",rows:1,sample:[{sku:"QA-IMPORT",name:"Importación de prueba"}],errors:[],note:"Vista previa sin cambios"}});
+      if (pathname === "/api/platform/import/commit") {
+        importWrites.push(request.postDataJSON());
+        if (importWrites.length === 1) return route.abort("failed");
+        return route.fulfill({status:202,json:{ok:true}});
+      }
+      if (pathname === "/api/platform/export") return route.fulfill({
+        headers:{"Content-Type":"text/csv","Content-Disposition":'attachment; filename="qa-catalogo.csv"'},
+        body:"sku,name\nQA-IMPORT,Importación de prueba\n"
+      });
       let json = { items: [] };
       if (pathname === "/api/catalog-taxonomy") json = {source:"drive",categories:["Dulces","Hogar"],
         subcategories:{Dulces:["Chocolate"],Hogar:["Vajilla"]},tags:["Japón"]};
@@ -141,11 +155,31 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
         folder: "TEST-INTEGRATION", image_model: asset.model, estimated_image_usd: .067 };
       else if (pathname.endsWith("/status")) json = { ready: true, configured: true, worker_ready: false, worker_can_queue: true, role: "admin", message: "Prueba" };
       else if (pathname.endsWith("/dashboard")) json = { stats: { low_stock: 1, out_of_stock: 0, sync_errors: 0, pending_jobs: 0, pending_products: 1 }, activity: [], ecommerce: null };
-      else if (pathname === "/api/platform/products") json = { items: catalogRemoved ? [] : [product], total: catalogRemoved ? 0 : 1 };
+      else if (pathname === "/api/platform/products") {
+        const search = new URL(request.url()).searchParams;
+        assert.equal(search.get("limit"), "24");
+        const query = search.get("q");
+        catalogReads.push(query);
+        if (query === "old") {
+          await new Promise(resolve => { releaseOldSearch = resolve; });
+          return route.fulfill({json:{items:[{...product,name:"Resultado obsoleto"}],total:1}}).catch(()=>{});
+        }
+        if (query === "flaky" && flakyCatalog) {
+          flakyCatalog = false;
+          return route.fulfill({status:503,json:{detail:"Servidor iniciándose"}});
+        }
+        const items = query === "photos"
+          ? Array.from({length:24},(_,index)=>({...product,id:`photo-card-${index}`,name:`Tarjeta ${index}`,image_id:`catalog-photo-${index}`}))
+          : catalogRemoved || query === "no-match" ? [] : [product];
+        json = {items,total:items.length};
+      }
       else if (pathname === "/api/platform/products/" + product.id) json = { product, images: [], assets: [asset], jobs: [], variants: [], movements: [], sync_events: [] };
       else if (pathname.endsWith("/assets")) json = { items: [asset] };
       else if (pathname === "/api/platform/jobs") json = {items:jobList};
-      else if (pathname.includes("/images/")) return route.fulfill({ contentType: "image/png", body: fs.readFileSync(path.join(__dirname, "frontend/public/logo.png")) });
+      else if (pathname.includes("/images/")) {
+        if (pathname.includes("catalog-photo-")) catalogPhotos.push(pathname);
+        return route.fulfill({ contentType: "image/png", body: fs.readFileSync(path.join(__dirname, "frontend/public/logo.png")) });
+      }
       else if (pathname.endsWith("/taxonomy")) json = { categories: [], brands: [] };
       return route.fulfill({ json });
     });
@@ -163,7 +197,31 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
       assert.ok(bounds.y > 660 && bounds.y + bounds.height <= 845, "Mobile navigation stays at the bottom");
     }
     await nav.getByRole("link", { name: "Productos", exact: true }).click();
+    const search = page.getByRole("textbox",{name:"Buscar productos",exact:true});
+    await search.fill("old");
+    await page.waitForFunction(() => document.body.textContent.includes("Cargando productos…"));
+    for (let i=0;i<100 && !releaseOldSearch;i++) await new Promise(r=>setTimeout(r,20));
+    assert.ok(releaseOldSearch,"Slow request began before the new search");
+    await search.fill("no-match");
+    await page.getByRole("heading",{name:"No hay productos que coincidan"}).waitFor();
+    releaseOldSearch();
+    assert.equal(await page.getByText("Resultado obsoleto").count(),0);
+    assert.equal(catalogReads.filter(q=>q==="no-match").length,1);
+    await search.fill("flaky");
+    await page.getByText("No se pudo cargar el catálogo",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"Reintentar catálogo",exact:true}).click();
+    await page.getByRole("button",{name:"Abrir producto "+product.name,exact:true}).waitFor();
+    await search.fill("photos");
+    await page.getByRole("img",{name:"Tarjeta 0",exact:true}).waitFor();
+    const lastPhoto = page.getByRole("button",{name:"Abrir producto Tarjeta 23",exact:true});
+    assert.equal(await lastPhoto.getByRole("img").count(),0,"Off-screen cards must not request Drive photos");
+    assert.ok(catalogPhotos.every(url=>!url.endsWith("catalog-photo-23")));
+    await lastPhoto.scrollIntoViewIfNeeded();
+    await lastPhoto.getByRole("img",{name:"Tarjeta 23",exact:true}).waitFor();
+    await search.scrollIntoViewIfNeeded();
+    await search.fill("");
     const removeButton = page.getByRole("button", {name:"Eliminar "+product.name,exact:true});
+    await removeButton.waitFor();
     assert.ok((await removeButton.boundingBox()).height >= 44, "Delete has a mobile touch target");
     await removeButton.click();
     const removeDialog = page.getByRole("dialog");
@@ -171,6 +229,14 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
     await removeDialog.getByText(/Las imágenes compartidas y el historial se conservan/).waitFor();
     assert.equal(controls.length,0,"Opening confirmation performs no deletion");
     await removeDialog.getByRole("button", {name:"Cancelar",exact:true}).click();
+    await page.getByRole("button",{name:"Abrir producto "+product.name,exact:true}).click();
+    await page.getByRole("button",{name:"Actualizar solo imágenes del borrador en WooCommerce",exact:true}).click();
+    const directDraft = page.getByRole("region",{name:"Galería de un borrador",exact:true});
+    await directDraft.waitFor();
+    assert.equal(await directDraft.getByLabel("SKU exacto del borrador",{exact:true}).inputValue(),product.sku);
+    assert.equal(await directDraft.getByRole("button",{name:/Sincronizar catálogo/}).count(),0);
+    assert.equal(draftRequests.length,0,"Opening the SKU shortcut creates no operation");
+    await page.getByRole("link",{name:"Volver al catálogo",exact:true}).click();
     await page.getByRole("button",{name:"Abrir producto "+product.name,exact:true}).click();
     await page.getByRole("button", { name: "Editar", exact: true }).click();
     assert.ok(await page.getByRole("textbox").count() > 3, "Editable product form is available");
@@ -227,7 +293,7 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
     await page.getByRole("heading", {name:"Tu catálogo empieza aquí",exact:true}).waitFor();
     assert.equal(controls[2].method,"DELETE");
     assert.deepEqual(controls[2].body,{confirm:true,version:product.version,delete_from_drive:true,retain_untrashable_images:true});
-    await page.getByText("Producto eliminado de la app y Sheets. Sus imágenes propias se enviaron a la papelera de Drive.",{exact:true}).waitFor();
+    await page.getByText("Producto eliminado de la app y Sheets. Una imagen se envió a la papelera de Drive.",{exact:true}).waitFor();
     catalogRemoved = false; retainMedia = true;
     await page.getByRole("button",{name:"Actualizar panel",exact:true}).click();
     await page.getByRole("button",{name:"Eliminar "+product.name,exact:true}).click();
@@ -250,10 +316,35 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
     await page.getByRole("heading",{name:"Trabajos y logs",exact:true}).waitFor();
     fs.mkdirSync(path.join(__dirname,"test-results"),{recursive:true});
     await page.screenshot({path:path.join(__dirname,"test-results","navigation-desktop.png"),fullPage:true});
+    await nav.getByRole("button",{name:"Importar / Exportar",exact:true}).click();
+    await page.getByRole("button",{name:"Google Sheets existente",exact:true}).click();
+    await page.getByText("Importación de prueba",{exact:true}).waitFor();
+    assert.equal(importWrites.length,0,"Preview performs no import");
+    const importConfirm = page.getByRole("button",{name:"Confirmar importación",exact:true});
+    await importConfirm.click();
+    await page.getByRole("dialog").getByRole("button",{name:"Respaldar e importar",exact:true}).click();
+    await page.getByRole("dialog").getByRole("alert").filter({hasText:/conexión/i}).waitFor();
+    await page.getByRole("dialog").getByRole("button",{name:"Respaldar e importar",exact:true}).click();
+    await page.getByText("Importación respaldada y en cola.",{exact:true}).waitFor();
+    assert.equal(importWrites.length,2);
+    assert.equal(importWrites[0].request_key,importWrites[1].request_key,"Do not duplicate a submitted import on retry");
+    const exportEvent = page.waitForEvent("download");
+    await page.getByRole("link",{name:"Descargar CSV",exact:true}).click();
+    assert.equal((await exportEvent).suggestedFilename(),"qa-catalogo.csv");
     await page.setViewportSize({width:390,height:844});
     await nav.getByRole("link",{name:"Inventario",exact:true}).click();
     await nav.getByRole("button",{name:"Conteo y movimientos",exact:true}).click();
     await page.getByRole("heading",{name:"Conteo y movimientos de Drive",exact:true}).waitFor();
+    const movement = page.locator(".p-card").filter({has:page.getByRole("heading",{name:"Registrar movimiento",exact:true})});
+    await movement.getByLabel("SKU",{exact:true}).fill(product.sku);
+    await movement.getByLabel("Cantidad",{exact:true}).fill("2");
+    await movement.getByLabel("Motivo",{exact:true}).fill("Prueba de movimiento");
+    await movement.getByLabel("Referencia",{exact:true}).fill("QA-MOV");
+    await movement.getByRole("button",{name:"Guardar movimiento en Drive",exact:true}).click();
+    assert.ok(!nativeWrites.some(w=>w.operation==="movement"));
+    await page.getByRole("dialog").getByRole("button",{name:"Guardar movimiento",exact:true}).click();
+    await movement.getByRole("cell",{name:"QA-MOV",exact:true}).waitFor();
+    assert.deepEqual(nativeWrites.find(w=>w.operation==="movement").body,{confirm:true,sku:product.sku,movement_type:"Entrada",quantity:2,reason:"Prueba de movimiento",reference:"QA-MOV"});
     const toolBounds = await nav.getByRole("button",{name:"Conteo y movimientos",exact:true}).boundingBox();
     assert.ok(toolBounds.y > 650 && toolBounds.height >= 44,"Tools have bottom mobile touch targets");
     await page.getByRole("button",{name:"Cargar inventario de Drive",exact:true}).click();
@@ -262,16 +353,16 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
     await page.getByRole("checkbox",{name:"Seleccionar conteo "+product.sku,exact:true}).check();
     await page.getByLabel("Conteo físico de "+product.sku,{exact:true}).fill("7");
     await page.getByRole("button",{name:"Guardar conteos seleccionados (1)",exact:true}).click();
-    assert.equal(nativeWrites.length,0,"Count confirmation opens without writing");
+    assert.equal(nativeWrites.filter(w=>w.operation==="counts").length,0,"Count confirmation opens without writing");
     await page.getByRole("dialog").getByRole("button",{name:"Guardar conteos",exact:true}).click();
     await page.getByText("Guardado en prueba",{exact:true}).waitFor();
-    assert.deepEqual(nativeWrites[0],{operation:"counts",body:{confirm:true,counts:[{sku:product.sku,stock:7}]}});
+    assert.deepEqual(nativeWrites.find(w=>w.operation==="counts"),{operation:"counts",body:{confirm:true,counts:[{sku:product.sku,stock:7}]}});
     await page.getByRole("button",{name:"Sincronizar catálogo de la app (2)",exact:true}).click();
-    assert.equal(nativeWrites.length,1,"Catalog sync opens confirmation before writing");
+    assert.equal(nativeWrites.filter(w=>w.operation==="sync").length,0,"Catalog sync opens confirmation before writing");
     await page.getByRole("dialog").getByRole("button",{name:"Sincronizar catálogo",exact:true}).click();
     await page.getByText(/Se sincronizó 1 producto/).waitFor();
-    assert.equal(nativeWrites[1].operation,"sync");
-    assert.deepEqual(nativeWrites[1].body,{confirm:true,skus:[product.sku,"123456xxxxxxx"]});
+    assert.equal(nativeWrites.find(w=>w.operation==="sync").operation,"sync");
+    assert.deepEqual(nativeWrites.find(w=>w.operation==="sync").body,{confirm:true,skus:[product.sku,"123456xxxxxxx"]});
     const warnings = page.getByRole("status",{name:"Advertencias de sincronización"});
     await warnings.waitFor();
     assert.equal(await warnings.getByRole("listitem").count(),2);
