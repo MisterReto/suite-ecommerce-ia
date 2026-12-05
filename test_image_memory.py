@@ -1,16 +1,18 @@
 """Real file/ASGI/concurrency tests; no network or paid image generation."""
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import io
 from pathlib import Path
 import stat
-import threading
-import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
+import httpx
 import pytest
+from fastapi import HTTPException
 from PIL import Image
 
+from catalog_platform import image_delivery
 from catalog_platform.image_delivery import drive_image, temporary_image
 from product_capture import ProductCapture
 from test_catalog_platform import setup, create, reference
@@ -23,7 +25,7 @@ def deliver(response, failure=None, headers=()):
             raise failure
         messages.append(message)
     async def receive():
-        return {"type": "http.disconnect"}
+        await asyncio.Event().wait()
     asyncio.run(response({"type": "http", "method": "GET", "headers": headers,
         "asgi": {"spec_version": "2.4"},
         "extensions": {"http.response.pathsend": {}}}, receive, send))
@@ -81,27 +83,106 @@ def test_ranges_cleanup_and_distinct_paths():
     assert not Path(a.path).exists() and not Path(b.path).exists()
 
 
-def test_concurrent_downloads_are_bounded_and_not_buffered():
-    lock = threading.Lock()
-    counts = {"active": 0, "peak": 0}
-    def write(file_id, path):
-        with lock:
-            counts["active"] += 1
-            counts["peak"] = max(counts["peak"], counts["active"])
-        try:
-            time.sleep(.02)
-            Path(path).write_bytes(file_id.encode())
-        finally:
-            with lock:
-                counts["active"] -= 1
-    drive = SimpleNamespace(download_to=write)
-    def fetch(i):
-        response = drive_image(lambda: drive, str(i), media_type="image/jpeg")
-        messages = deliver(response)
-        return b"".join(m.get("body", b"") for m in messages)
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        assert list(pool.map(fetch, range(8))) == [str(i).encode() for i in range(8)]
-    assert counts["peak"] == 2 and counts["active"] == 0
+def drive_source(monkeypatch, handler):
+    monkeypatch.setattr(image_delivery, "AsyncClient",
+                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handler)))
+    return Mock(side_effect=lambda: SimpleNamespace(
+        image_request=lambda file_id, refresh=False: (
+            f"https://drive.example.test/{file_id}", {"X-Test-Refresh": str(refresh)}, {}),
+        close=Mock(),
+    ))
+
+
+@pytest.mark.parametrize("requested,status,body", [
+    ((), 200, b"0123456789" * 20000),
+    (((b"range", b"bytes=1-3"),), 206, b"123"),
+    (((b"range", b"bytes=1-3"), (b"if-range", b'"old"')), 200, b"0123456789" * 20000),
+])
+def test_drive_response_headers_and_range(monkeypatch, requested, status, body):
+    payload = b"0123456789" * 20000
+    origin_headers = {"Content-Length": str(len(payload)), "ETag": '"fresh"',
+                      "Last-Modified": "Thu, 03 Dec 2026 12:00:00 GMT"}
+    factory = drive_source(monkeypatch, lambda _: httpx.Response(
+        200, headers=origin_headers, stream=httpx.ByteStream(payload)))
+    create_path = Mock(wraps=image_delivery.temporary_path)
+    monkeypatch.setattr(image_delivery, "temporary_path", create_path)
+    paths = set(Path("/tmp").glob("rincon_image_*"))
+    response = drive_image(factory, "image", media_type="image/png", download=True)
+    messages = deliver(response, headers=requested)
+    headers = dict(messages[0]["headers"])
+    assert messages[0]["status"] == status
+    assert headers[b"content-type"] == b"image/png"
+    assert headers[b"content-length"] == str(len(body)).encode()
+    assert headers[b"cache-control"] == b"no-store"
+    assert headers[b"content-disposition"] == b"attachment; filename=imagen-rincon"
+    assert headers[b"accept-ranges"] == b"bytes"
+    assert headers[b"etag"] == b'"fresh"'
+    assert headers[b"last-modified"] == b"Thu, 03 Dec 2026 12:00:00 GMT"
+    assert b"".join(m.get("body", b"") for m in messages) == body
+    assert max(len(m.get("body", b"")) for m in messages) <= 65536
+    assert create_path.call_count == bool(requested)
+    assert set(Path("/tmp").glob("rincon_image_*")) == paths
+
+
+@pytest.mark.parametrize("stall", ["upstream", "downstream"])
+def test_download_slots_cover_upstream_and_slow_clients(monkeypatch, stall):
+    async def scenario():
+        reached = [asyncio.Event() for _ in range(4)]
+        disconnected = [asyncio.Event() for _ in range(4)]
+        closed = set()
+
+        class Source(httpx.AsyncByteStream):
+            def __init__(self, idx):
+                self.idx = idx
+
+            async def __aiter__(self):
+                if stall == "upstream" and self.idx < 2:
+                    reached[self.idx].set()
+                    await asyncio.Event().wait()
+                yield b"x" * 65536
+
+            async def aclose(self):
+                closed.add(self.idx)
+
+        factory = drive_source(monkeypatch, lambda request: httpx.Response(
+            200, headers={"Content-Length": "65536"}, stream=Source(int(request.url.path[1:]))))
+
+        async def fetch(idx):
+            async def receive():
+                await disconnected[idx].wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if message.get("body"):
+                    reached[idx].set()
+                    if stall == "downstream" and idx < 2:
+                        await asyncio.Event().wait()
+
+            response = drive_image(factory, str(idx), media_type="image/jpeg")
+            await response({"type": "http", "method": "GET", "headers": [],
+                            "asgi": {"spec_version": "2.4"}}, receive, send)
+
+        async with asyncio.timeout(5):
+            first, second = [asyncio.create_task(fetch(idx)) for idx in range(2)]
+            await asyncio.gather(reached[0].wait(), reached[1].wait())
+            waiting = asyncio.create_task(fetch(2))
+            await asyncio.sleep(0)
+            assert factory.call_count == 2
+            disconnected[2].set()
+            await waiting
+            assert factory.call_count == 2
+            third = asyncio.create_task(fetch(3))
+            disconnected[0].set()
+            await first
+            await third
+            assert reached[3].is_set()
+            assert closed == {0, 3}
+            disconnected[1].set()
+            await second
+            assert closed == {0, 1, 3}
+            assert factory.call_count == 3
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("fmt,orientation", [("JPEG", 1), ("JPEG", 6), ("PNG", 1)])
@@ -128,51 +209,42 @@ def test_preview_uses_bounded_disk_download_preserving_orientation(monkeypatch, 
         assert result.getpixel((0, 0))[0] > 240
 
 
-def test_drive_download_retains_ownership_check(tmp_path):
+def test_drive_download_retains_ownership_check(monkeypatch):
     from drive_service import DriveService
-    drive = DriveService(None, "authorized")
+    sdk = Mock()
+    drive = DriveService(sdk, "authorized")
     drive.owns = lambda _: False
-    with pytest.raises(ValueError):
-        drive_image(lambda: drive, "foreign", media_type="image/jpeg")
+    transport = Mock()
+    monkeypatch.setattr(image_delivery, "AsyncClient", transport)
+    with pytest.raises(HTTPException) as denied:
+        deliver(drive_image(lambda: drive, "foreign", media_type="image/jpeg"))
+    assert denied.value.status_code == 404
+    sdk.close.assert_called_once()
+    sdk.files.assert_not_called()
+    transport.assert_not_called()
 
 
-def test_client_lifecycle_is_bounded_before_construction():
-    lock = threading.Lock()
-    counts = {"active": 0, "peak": 0, "created": 0, "closed": 0}
-    class Client:
-        def __init__(self):
-            with lock:
-                counts["active"] += 1
-                counts["created"] += 1
-                counts["peak"] = max(counts["peak"], counts["active"])
-            time.sleep(.01)  # Represents discovery/folder validation, before media I/O.
-        def download_to(self, key, path):
-            time.sleep(.01)
-            Path(path).write_bytes(key.encode())
-        def close(self):
-            with lock:
-                counts["active"] -= 1
-                counts["closed"] += 1
-    def fetch(i):
-        response = drive_image(Client, str(i), media_type="image/jpeg")
-        return b"".join(m.get("body", b"") for m in deliver(response))
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        assert list(pool.map(fetch, range(24))) == [str(i).encode() for i in range(24)]
-    assert counts == {"active": 0, "peak": 2, "created": 24, "closed": 24}
+def test_download_refuses_oversized_drive_response(monkeypatch):
+    stream = MagicMock(spec=httpx.AsyncByteStream)
+    factory = drive_source(monkeypatch, lambda _: httpx.Response(
+        200, headers={"Content-Length": "12000001"}, stream=stream))
+    with pytest.raises(HTTPException) as rejected:
+        deliver(drive_image(factory, "image", media_type="image/jpeg"))
+    assert rejected.value.status_code == 502
+    stream.__aiter__.assert_not_called()
 
 
-def test_failed_media_download_closes_client_and_unlinks_partial_file():
-    from unittest.mock import Mock
-    paths = []
-    def fail(key, path):
-        paths.append(Path(path))
-        Path(path).write_bytes(b"partial")
-        raise ValueError("not authorized")
-    client = SimpleNamespace(download_to=fail, close=Mock())
-    with pytest.raises(ValueError, match="not authorized"):
-        drive_image(lambda: client, "foreign", media_type="image/jpeg")
-    client.close.assert_called_once()
-    assert len(paths) == 1 and not paths[0].exists()
+def test_download_refreshes_expired_media_authorization_once(monkeypatch):
+    def origin(request):
+        if request.headers["X-Test-Refresh"] == "False":
+            return httpx.Response(401)
+        return httpx.Response(200, headers={"Content-Length": "5"},
+                              stream=httpx.ByteStream(b"image"))
+    factory = drive_source(monkeypatch, origin)
+    messages = deliver(drive_image(factory, "image", media_type="image/jpeg"))
+    assert factory.call_count == 2
+    assert messages[0]["status"] == 200
+    assert b"".join(m.get("body", b"") for m in messages) == b"image"
 
 
 def test_failed_drive_folder_validation_closes_the_owned_client():

@@ -10,11 +10,13 @@ import os
 from pathlib import Path
 import secrets
 import time
+from functools import partial
 from unittest.mock import Mock
 os.environ.setdefault("GOOGLE_CLIENT_ID","test")
 os.environ.setdefault("GOOGLE_CLIENT_SECRET","test")
 os.environ.setdefault("GOOGLE_REDIRECT_URI","https://suite.example/auth/callback")
 import pytest
+import httpx
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from PIL import Image,ImageDraw
@@ -34,6 +36,10 @@ class DriveDouble:
     def download(self,key): return self.files[key]
     def download_to(self,key,path):
         Path(path).write_bytes(self.files[key]);return path
+    def image_request(self,key,*,refresh=False):
+        return f"https://drive.example.test/{key}", {}, {}
+    def close(self):
+        pass
     def working_folder(self,*parts): return "/".join(parts)
     def folder(self,name,parent=None): return (parent + "/" if parent else "") + name
     def upload(self,path,name,folder,properties=None):
@@ -63,7 +69,14 @@ def setup(tmp_path,monkeypatch):
         save_profile(db, tenant, value["email"])
     drive=DriveDouble(tenant)
     from drive_service import DriveService
+    from catalog_platform import image_delivery
     monkeypatch.setattr(DriveService,"for_session",lambda *args:drive)
+    def media_response(request):
+        content = drive.files[request.url.path.removeprefix("/")]
+        return httpx.Response(200, headers={"Content-Length": str(len(content))},
+                              stream=httpx.ByteStream(content))
+    monkeypatch.setattr(image_delivery, "AsyncClient",
+                        partial(httpx.AsyncClient, transport=httpx.MockTransport(media_response)))
     client=TestClient(service_entrypoint.fastapi_app,base_url="https://suite.example");client.cookies.set("session_id",sid)
     yield client,value,drive
     with transaction() as db:

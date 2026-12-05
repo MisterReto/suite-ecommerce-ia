@@ -70,7 +70,8 @@ def transaction():
         ids = db.info.get("dispatch_ids", ())
         if ids:
             from .worker_wakeup import notify
-            notify()
             from .redis_broker import publish_committed
 
             publish_committed(ids)
+            # If delivery failed, the SQL outbox can still be recovered on wake.
+            notify()

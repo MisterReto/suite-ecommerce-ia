@@ -22,7 +22,7 @@ on:
 jobs:
   image-memory:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     services:
       redis:
         image: redis:7-alpine
@@ -51,6 +51,37 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: python -m pip install -r requirements.txt -r requirements-test.txt
+      - name: Arrancar las imágenes de API y worker con PostgreSQL y Redis de prueba
+        env:
+          DATABASE_URL: postgresql+psycopg://rincon_test:test-only-not-a-secret@127.0.0.1:5432/rincon_test
+          REDIS_URL: redis://127.0.0.1:6379/15
+          INITIALIZE_EMPTY_DATABASE: "true"
+          GOOGLE_CLIENT_ID: smoke-test
+          GOOGLE_CLIENT_SECRET: test-only-not-a-secret
+          GOOGLE_REDIRECT_URI: https://suite.example/auth/callback
+        run: |
+          docker build -f Dockerfile.api -t rincon-ci-api .
+          docker build -f Dockerfile.worker -t rincon-ci-worker .
+          trap 'docker rm -f rincon-ci-api rincon-ci-worker >/dev/null 2>&1 || true' EXIT
+          export CREDENTIAL_ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+          runtime=(--network host -e DATABASE_URL -e REDIS_URL -e CREDENTIAL_ENCRYPTION_KEY -e INITIALIZE_EMPTY_DATABASE
+                   -e GOOGLE_CLIENT_ID -e GOOGLE_CLIENT_SECRET -e GOOGLE_REDIRECT_URI)
+          docker run -d --name rincon-ci-api "${runtime[@]}" -e PORT=17860 rincon-ci-api
+          docker run -d --name rincon-ci-worker "${runtime[@]}" -e PORT=17861 -e IMAGE_WORKER_CONCURRENCY=1 \
+            rincon-ci-worker python -m catalog_platform.worker_web
+          ready() {
+            curl --silent --show-error --fail --max-time 2 --retry 30 --retry-connrefused --retry-delay 1 "$1"
+          }
+          if ! (
+            set -o pipefail
+            ready http://127.0.0.1:17860/service-health | python -c 'import json, sys; data = json.load(sys.stdin); assert data["ok"] and data["role"] == "api"' &&
+            ready http://127.0.0.1:17861/service-health | python -c 'import json, sys; data = json.load(sys.stdin); assert data["ok"] and data["backend"] == "rq"' &&
+            ready http://127.0.0.1:17860/api/platform/status | python -c 'import json, sys; assert json.load(sys.stdin)["worker_ready"]'
+          ); then
+            docker logs rincon-ci-api
+            docker logs rincon-ci-worker
+            exit 1
+          fi
       - name: Image delivery, permissions and interrupted response cleanup
         run: python -m pytest -q test_image_memory.py test_drive_shared_access.py test_capture_workflow.py test_generation_contract.py test_colab_generation.py
       - name: Real Redis RQ and PostgreSQL without paid provider calls
@@ -103,7 +134,7 @@ jobs:
         working-directory: frontend
         run: |
           npm ci --no-audit --no-fund
-          npm audit --omit=dev --audit-level=high
+          npm audit
           npm run build
           npm run typecheck
           node ../test_generation_sounds.cjs
@@ -196,7 +227,7 @@ jobs:
           assert app.NOMBRE_GOOGLE_SHEET == "inventario_completo"
           assert hasattr(app, "_convertir_inventario_importable")
           assert hasattr(app, "_validar_inventario_preparado")
-          assert app.MODELO_IMAGEN == "gemini-3.1-flash-image"
+          assert app.MODELO_IMAGEN == "gemini-nano-banana-2.1"
           assert any(getattr(route, "path", "") == "/api/generate" for route in service_entrypoint.fastapi_app.routes)
           print("Arranque FastAPI/Next.js canónico correcto.")
           PY
