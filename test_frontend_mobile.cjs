@@ -40,7 +40,13 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
     const requests = [];
     const controls = [];
     const nativeWrites = [];
-    const productEdits = [], wcReviews = [];
+    const productEdits = [], wcReviews = [], draftRequests = [];
+    const draftSku = "QA-SEC-BROWSER";
+    const draftPreview = {id:"draft-review",status:"completed",mode:"preview",store:"https://example.test",
+      draft_sku:draftSku,sync_images:true,counts:{image_product:1},rows:[{sku:draftSku,key:"draft-row",
+        category:"image_product",image_state:"update",remote:18,remote_status:"draft"}]};
+    const draftResult = {...draftPreview,id:"draft-result",mode:"apply",counts:{images_updated:1},
+      rows:[{sku:draftSku,category:"image_product",remote:18,outcome:"images_updated"}]};
     let remaining = 2, batchSteps = 0;
     let catalogRemoved = false, retainMedia = false;
     let jobList = ["studio_generation", "generation", "enrichment"].map((kind, index) => ({
@@ -50,6 +56,19 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
     await page.route("**/service-health", route => route.fulfill({ json: { ok: true, backend: "fastapi" } }));
     await page.route("**/api/**", async route => {
       const request = route.request(); const pathname = new URL(request.url()).pathname;
+      const reconciliation = "/api/woocommerce/reconciliation";
+      if (pathname === reconciliation) {
+        assert.equal(request.method(),"GET");
+        return route.fulfill({json:{job:null,last_sync:null}});
+      }
+      if (pathname === reconciliation+"/draft-images" || pathname === reconciliation+"/draft-review/apply") {
+        assert.equal(request.method(),"POST");
+        draftRequests.push(request.postDataJSON());
+        return route.fulfill({json:pathname.endsWith("/apply") ? draftResult : draftPreview});
+      }
+      if (pathname === reconciliation+"/draft-review" || pathname === reconciliation+"/draft-result") {
+        return route.fulfill({json:pathname.endsWith("/draft-result") ? draftResult : draftPreview});
+      }
       if (pathname.startsWith('/api/woocommerce/')) {
         const row = {kind:'variant',sku:'041789002960',name:'Maruchan Camarón, Limón y Habanero',
           brand:'Maruchan',category:'Ramen',price:'12',parent_sku:'041789xxxxxx',variants:0};
@@ -277,6 +296,18 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
     await wcReview.getByRole('checkbox',{name:/Confirmo cargar y publicar/}).check();
     assert.ok(await wcReview.getByRole('button',{name:'Cargar selección',exact:true}).isEnabled());
     assert.deepEqual(wcReviews.map(r=>r.options.allow_published_family),[false,true]);
+    const sync = page.getByRole("region",{name:"Sincronización del catálogo",exact:true});
+    await sync.getByLabel("SKU exacto del borrador",{exact:true}).fill(draftSku);
+    await sync.getByRole("button",{name:"Revisar imágenes del borrador",exact:true}).click();
+    await sync.getByRole("checkbox",{name:"Seleccionar "+draftSku,exact:true}).check();
+    assert.equal(await sync.getByRole("checkbox",{name:/Seleccionar todos los cambios/}).count(),0);
+    assert.equal(await sync.getByRole("button",{name:/Publicar todos los posibles/}).count(),0);
+    await sync.getByRole("button",{name:"Revisar selección",exact:true}).click();
+    const draftDialog = page.getByRole("dialog").filter({hasText:"Confirmar galería del borrador"});
+    await draftDialog.getByText(/conservar el producto en borrador/).waitFor();
+    await draftDialog.getByRole("button",{name:"Confirmar y aplicar",exact:true}).click();
+    await sync.getByText("Imágenes actualizadas: 1",{exact:true}).waitFor();
+    assert.deepEqual(draftRequests,[{sku:draftSku},{confirm:true,publications:false,all:false,keys:["draft-row"]}]);
     assert.ok(!nativeWrites.some(row => /media|product-sync|batch/.test(row.operation)), "No store writes");
     assert.deepEqual(errors, [], "No browser exceptions");
     console.log("Browser: 360/390/430px, sidebar/bottom tools, local counts and logs, removed integration controls, deletion/cancellation and paid idempotency passed.");

@@ -23,6 +23,7 @@ from .security import require_role
 from .woocommerce_export import Exporter, store_url
 
 KIND = "wc_reconcile"
+DRAFT_IMAGES = "app_draft_images"
 ELIGIBLE = {"missing","publish","remove","image_product","image_variation","product_data"}
 TTL = 3600
 
@@ -82,7 +83,13 @@ def account(job):
     return value
 
 
+def draft_image_target(row, sku):
+    return (row["sku"]==sku and row["remote_sku"]==norm(sku) and row["local"] and row["remote"]
+            and row["kind"]=="simple" and not row["parent"] and row["remote_status"]=="draft")
+
+
 def image_rows(index, job, galleries, source_error, check, product_fields=None):
+    draft_sku = job["payload"].get("draft_sku")
     for row in index.rows():
         check()
         if job["payload"].get("preview") and row["remote"] and not index.db.execute(
@@ -92,6 +99,13 @@ def image_rows(index, job, galleries, source_error, check, product_fields=None):
                 {norm(row["sku"]),norm(row.get("parent_sku"))}
                 or row["category"] not in {"match","publish","missing","remove"}):
             continue
+        if draft_sku:
+            if row["category"]!="publish" or not draft_image_target(row,draft_sku):
+                continue
+            remote_sku = index.db.execute("SELECT display FROM remote WHERE id=?",(row["remote"],)).fetchone()[0]
+            if remote_sku!=draft_sku:
+                continue
+            row["category"] = "match"
         changes = product_fields.plan(row) if product_fields and row["category"] in {"match","publish"} else {}
         if job["payload"].get("sync_images") and row["category"] in {"match","publish"}:
             try:
@@ -121,8 +135,11 @@ def process(job, owner):
     if payload["store"] != origin:
         raise ValueError("Cambió la tienda. Genera otra vista previa.")
     require_role({"email":job["actor"]},"admin")
-    if payload.get("direction") != "app_to_store":
+    direction, draft_sku = payload.get("direction"), payload.get("draft_sku")
+    if direction not in {"app_to_store",DRAFT_IMAGES} or bool(draft_sku)!=(direction==DRAFT_IMAGES):
         raise ValueError("Genera una nueva vista previa para sincronizar WooCommerce.")
+    if draft_sku and (not payload.get("sync_images") or payload.get("sync_fields") or payload.get("retry_sku")):
+        raise ValueError("La revisión del borrador solo admite cambios de galería.")
     root = os.getenv("GOOGLE_DRIVE_FOLDER_ID")
     if not root or root != job["tenant_id"]:
         raise ValueError("Selecciona la carpeta del inventario principal antes de sincronizar la tienda.")
@@ -173,6 +190,8 @@ def process(job, owner):
                     if len(batch)==PAGE:
                         connection().setex(page_key(job["id"],page),TTL,json.dumps(batch))
                         page,batch = page+1,[]
+                if draft_sku and not counts:
+                    raise ValueError("Se requiere un producto simple en borrador con el mismo SKU exacto en ambos catálogos.")
                 if batch:
                     connection().setex(page_key(job["id"],page),TTL,json.dumps(batch))
                     page += 1
@@ -186,9 +205,14 @@ def apply_selection(index, engine, job, checkpoint, counts, rows, galleries, pro
     dbi.execute("CREATE TABLE approved(key TEXT PRIMARY KEY, data TEXT, remote INTEGER)")
     dbi.execute("CREATE INDEX approved_remote ON approved(remote)")
     selected = set(payload["keys"])
+    draft_sku = payload.get("draft_sku")
+    if draft_sku and (payload["all"] or payload.get("publications") or len(selected)!=1 or payload["pages"]!=1):
+        raise ValueError("Selecciona únicamente el borrador revisado.")
     for page in range(payload["pages"]):
         checkpoint()
         for row in read_page(payload["preview"],page):
+            if draft_sku and (row["category"]!="image_product" or not draft_image_target(row,draft_sku)):
+                continue
             if row["category"] in ELIGIBLE and (payload["all"] or row["key"] in selected or
                     (payload.get("publications") and row["category"] in {"missing","publish"})):
                 dbi.execute("INSERT INTO approved VALUES(?,?,?)",(row["key"],json.dumps(row),row["remote"]))
@@ -246,7 +270,7 @@ def apply_selection(index, engine, job, checkpoint, counts, rows, galleries, pro
                         outcome = product_fields.apply(row,guard)
                         row["fields_updated"] = outcome=="fields_updated"
                     if row.get("image_state")=="update" and outcome!="stale":
-                        outcome = galleries.apply(row,guard)
+                        outcome = galleries.apply(row,guard,draft_only=True) if draft_sku else galleries.apply(row,guard)
                 except queue.JobCancelled:
                     raise
                 except Exception as exc:

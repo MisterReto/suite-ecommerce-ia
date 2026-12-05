@@ -13,7 +13,10 @@ import requests
 log = logging.getLogger("rincon.worker-wakeup")
 _lock = threading.Lock()
 _pending = False
-_last_attempt = 0.0
+_last_attempt = float("-inf")
+# Cover Render's cold-start window with short, separate requests.
+WAKE_DELAYS = (0, 5, 10, 20, 30)
+WAKE_TIMEOUT = (2, 5)
 
 
 # Valida el origen HTTPS onrender.com del worker antes de construir la URL de salud.
@@ -60,23 +63,41 @@ def notify():
     return True
 
 
-# Hace una lectura de salud sin cookies ni secretos y con tiempo limitado; no genera ni
-# reintenta una escritura.
+def confirmed_ready(response):
+    if response.status_code != 200:
+        return False
+    if (response.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"
+            or response.headers.get("Transfer-Encoding")):
+        return False
+    try:
+        if not 0 < int(response.headers.get("Content-Length", 0)) <= 512:
+            return False
+        health = response.json()
+    except ValueError:
+        return False
+    return (isinstance(health, dict) and health.get("ok") is True
+            and health.get("role") == "image-worker" and health.get("backend") == "rq")
+
+
+# Los reintentos consultan solo la salud; los IDs ya están en Redis o en la bandeja SQL.
 def _wake():
     global _pending
     try:
         # Retry public GETs during a cold start, never the queued operation itself.
-        for attempt in range(3):
+        url = health_url()
+        if not url:
+            return
+        for delay in WAKE_DELAYS:
+            if delay:
+                time.sleep(delay)
             try:
-                with requests.get(health_url(), timeout=(5, 90), allow_redirects=False) as response:
-                    if response.status_code == 200:
+                with requests.get(url, timeout=WAKE_TIMEOUT, allow_redirects=False, stream=True) as response:
+                    if confirmed_ready(response):
                         return
-                    if response.status_code not in {502, 503, 504}:
+                    if response.status_code not in {200, 429, 500, 502, 503, 504}:
                         break
             except requests.RequestException:
                 pass
-            if attempt < 2:
-                time.sleep(3)
         log.warning("Worker pendiente de arranque; el trabajo permanece en SQL.")
     except (requests.RequestException, ValueError, RuntimeError):
         log.warning("No se pudo despertar el worker; el trabajo permanece en SQL.")
