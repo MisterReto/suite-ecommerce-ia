@@ -13,7 +13,7 @@ from rq.serializers import JSONSerializer
 from rq.timeouts import TimerDeathPenalty
 from sqlalchemy import select
 
-from catalog_platform import redis_broker, worker
+from catalog_platform import redis_broker, worker, worker_wakeup
 from catalog_platform.database import transaction
 from catalog_platform.models import GenerationJob, uid
 from test_woocommerce_api import publication, preview, submit
@@ -28,7 +28,7 @@ class ControlledWorker(SimpleWorker):
 
 
 def test_rq_delivers_only_id_and_consumes_publication_once(publication, monkeypatch):
-    client, value, (_, products, *_) = publication
+    client, value, (calls, products, *_) = publication
     connection = fakeredis.FakeRedis(version=(7, 0))
     monkeypatch.setattr(redis_broker, "connection", lambda: connection)
     monkeypatch.setattr(redis_broker, "QUEUE_NAME", "test-images-" + uid())
@@ -46,13 +46,23 @@ def test_rq_delivers_only_id_and_consumes_publication_once(publication, monkeypa
     assert publication_queue.count == 1 and broker.rq_queue().count == 0
     assert list(publication_queue.jobs[0].args) == [job_id]
     assert "test-read-write-secret" not in publication_queue.jobs[0].data.decode()
+    wake = Mock(side_effect=requests.Timeout)
+    monkeypatch.setattr(worker_wakeup.requests, "get", wake)
+    monkeypatch.setattr(worker_wakeup, "WAKE_DELAYS", (0, 0, 0))
+    worker_wakeup._wake()
+    assert wake.call_count == 3
+    assert publication_queue.job_ids == ["rincon-" + job_id]
+    assert all(call["method"] == "GET" for call in calls)
     ControlledWorker([broker.rq_queue(), publication_queue], connection=connection,
                      serializer=JSONSerializer).work(burst=True, logging_level="WARNING")
     assert set(products) == {"S1"}
     with transaction() as db:
         assert db.get(GenerationJob, job_id).status == "completed"
+    writes = [call for call in calls if call["method"] != "GET"]
+    worker_wakeup._wake()
     worker.execute_job(job_id)
     assert len(products) == 1
+    assert writes and [call for call in calls if call["method"] != "GET"] == writes
 
 
 def test_worker_queue_order_preserves_image_priority(monkeypatch):

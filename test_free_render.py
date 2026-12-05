@@ -2,17 +2,20 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import base64
+from pathlib import Path
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 from unittest.mock import Mock
 import pytest
 import requests
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import make_url
-from catalog_platform import queue, redis_broker, worker_wakeup, worker_web
+from catalog_platform import queue, redis_broker, redis_worker, worker_wakeup, worker_web
 from catalog_platform.database import engine_for, transaction
 from catalog_platform.initialize import initialize_empty_database
 from catalog_platform.models import Base, GenerationJob, WorkerHeartbeat, uid
@@ -96,7 +99,8 @@ def test_worker_wakeup_does_not_send_secrets_or_follow_redirects(monkeypatch):
     get = Mock(return_value=response)
     monkeypatch.setattr(worker_wakeup.requests, "get", get)
     worker_wakeup._wake()
-    get.assert_called_once_with("https://rincon-worker.onrender.com/service-health", timeout=(5, 90), allow_redirects=False)
+    get.assert_called_once_with("https://rincon-worker.onrender.com/service-health",
+                                timeout=(2, 5), allow_redirects=False, stream=True)
 
 
 def test_worker_wakeup_is_async_and_coalesces_cold_starts(monkeypatch):
@@ -115,19 +119,25 @@ def test_worker_wakeup_is_async_and_coalesces_cold_starts(monkeypatch):
 
 def test_failed_wakeup_is_safe_and_can_be_retried(monkeypatch, caplog):
     monkeypatch.setenv("IMAGE_WORKER_ORIGIN", "https://rincon-worker.onrender.com")
-    monkeypatch.setattr(worker_wakeup.requests, "get", Mock(side_effect=requests.Timeout("secret-response")))
-    monkeypatch.setattr(worker_wakeup.time, "sleep", Mock())
+    get = Mock(side_effect=requests.Timeout("secret-response"))
+    monkeypatch.setattr(worker_wakeup.requests, "get", get)
+    sleep = Mock()
+    monkeypatch.setattr(worker_wakeup.time, "sleep", sleep)
     monkeypatch.setattr(worker_wakeup, "_pending", True)
     worker_wakeup._wake()
     assert not worker_wakeup._pending
+    assert get.call_count == 5
+    assert [call.args[0] for call in sleep.call_args_list] == [5, 10, 20, 30]
     assert "permanece en SQL" in caplog.text and "secret-response" not in caplog.text
 
 
 def test_worker_wakeup_retries_readiness_until_cold_start_finishes(monkeypatch):
     monkeypatch.setenv("IMAGE_WORKER_ORIGIN", "https://rincon-worker.onrender.com")
     responses = []
-    for status in (503, 200):
-        response = Mock(status_code=status)
+    for status, mime, ok in ((503, "application/json", False), (200, "text/html", False),
+                             (200, "application/json", True)):
+        response = Mock(status_code=status, headers={"Content-Type": mime, "Content-Length": "72"})
+        response.json.return_value = {"ok": ok, "role": "image-worker", "backend": "rq"}
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=None)
         responses.append(response)
@@ -135,8 +145,9 @@ def test_worker_wakeup_retries_readiness_until_cold_start_finishes(monkeypatch):
     monkeypatch.setattr(worker_wakeup.requests, "get", get)
     monkeypatch.setattr(worker_wakeup.time, "sleep", Mock())
     worker_wakeup._wake()
-    assert get.call_count == 3
-    assert all(call.kwargs == {"timeout": (5, 90), "allow_redirects": False}
+    assert get.call_count == 4
+    responses[1].json.assert_not_called()
+    assert all(call.kwargs == {"timeout": (2, 5), "allow_redirects": False, "stream": True}
                for call in get.call_args_list)
     assert not worker_wakeup._pending
 
@@ -155,18 +166,20 @@ def test_thread_start_failure_does_not_fail_an_accepted_sql_job(monkeypatch):
 
 def test_rollback_never_wakes_worker_but_committed_job_does(setup, monkeypatch):
     _, value, _ = setup
-    notify = Mock()
-    monkeypatch.setattr(worker_wakeup, "notify", notify)
+    calls = Mock()
+    monkeypatch.setattr(worker_wakeup, "notify", calls.notify)
+    monkeypatch.setattr(redis_broker, "publish_committed", calls.publish)
     with pytest.raises(ValueError):
         with transaction() as db:
             job = GenerationJob(tenant_id=value["platform_tenant"], actor=value["email"], request_key=uid(), payload={})
             db.add(job); queue.dispatch(db, job)
             raise ValueError("rollback")
-    notify.assert_not_called()
+    assert calls.mock_calls == []
     with transaction() as db:
         job = GenerationJob(tenant_id=value["platform_tenant"], actor=value["email"], request_key=uid(), payload={})
         db.add(job); queue.dispatch(db, job); job_id = job.id
-    notify.assert_called_once()
+    assert [call[0] for call in calls.mock_calls] == ["publish", "notify"]
+    calls.publish.assert_called_once_with({job_id})
     with transaction() as db:
         assert db.get(GenerationJob, job_id).status == "queued"
 
@@ -194,6 +207,12 @@ def test_dormant_worker_accepts_exactly_one_job_then_consumes_once(redis_mode, m
     assert replay.json()["jobs"][0]["id"] == job_id
     assert maker.call_count == 0 and notify.called
     assert redis_broker.rq_queue().count == 1
+    get = Mock(side_effect=requests.Timeout)
+    monkeypatch.setattr(worker_wakeup.requests, "get", get)
+    monkeypatch.setattr(worker_wakeup, "WAKE_DELAYS", (0, 0, 0))
+    worker_wakeup._wake()
+    assert get.call_count == 3 and maker.call_count == 0
+    assert redis_broker.rq_queue().job_ids == ["rincon-" + job_id]
     consume()
     assert maker.call_count == 1
     consume()
@@ -309,6 +328,7 @@ def test_rq_supervisor_backs_off_idle_sql_and_recovers(monkeypatch):
     monkeypatch.setattr(redis_worker, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(redis_broker, "reconcile", reconcile)
     monkeypatch.setattr(redis_broker, "connection", lambda: redis)
+    monkeypatch.setattr(redis_worker, "consumer_ready", lambda _: True)
     pool, ready = Mock(), Mock()
     pool.poll.return_value = None
     redis_worker.supervise(pool, stopped, ready)
@@ -316,3 +336,53 @@ def test_rq_supervisor_backs_off_idle_sql_and_recovers(monkeypatch):
     assert ready.set.called and scans[:3] == [0, 5, 15]
     assert max(b - a for a, b in zip(scans, scans[1:])) == 600
     assert max(b - a for a, b in zip(beats, beats[1:])) == 30
+
+
+def test_rq_registration_health_and_job_recover_across_restart(redis_mode, monkeypatch):
+    monkeypatch.setattr(redis_broker, "PUBLICATION_QUEUE_NAME", "rincon-test-wc-" + uid())
+    image_queue, wc_queue = redis_broker.rq_queue(), redis_broker.rq_queue("woocommerce_export")
+    ready = threading.Event()
+    server = worker_web.health_server(ready, 0)
+    http_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    http_thread.start()
+    url = f"http://127.0.0.1:{server.server_port}/service-health"
+
+    def probe(expected):
+        with requests.get(url, timeout=3, stream=True) as response:
+            assert worker_wakeup.confirmed_ready(response) is expected
+
+    try:
+        for target in (image_queue, wc_queue):
+            probe(False)
+            job = target.enqueue("operator.add", 19, 23)
+            pool = subprocess.Popen(
+                [str(Path(sys.executable).with_name("rq")), "worker-pool",
+                 "--config", "catalog_platform.rq_settings", "--serializer", "json",
+                 "--num-workers", "1", "--logging-level", "WARNING",
+                 image_queue.name, wc_queue.name],
+                start_new_session=True,
+            )
+            stopped = threading.Event()
+            check = threading.Thread(target=redis_worker.supervise, args=(pool, stopped, ready), daemon=True)
+            check.start()
+            try:
+                assert ready.wait(15)
+                probe(True)
+                deadline = time.monotonic() + 10
+                while not job.is_finished and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                assert job.return_value() == 42
+                assert redis_worker.consumer_ready(pool)
+            finally:
+                stopped.set()
+                check.join(timeout=5)
+                ready.clear()
+                if pool.poll() is None:
+                    os.killpg(pool.pid, signal.SIGTERM)
+                pool.wait(timeout=10)
+            assert not redis_worker.consumer_ready(pool)
+    finally:
+        server.shutdown()
+        server.server_close()
+        http_thread.join(timeout=3)
+        wc_queue.delete(delete_jobs=True)
