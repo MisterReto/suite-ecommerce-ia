@@ -56,12 +56,16 @@ jobs:
           DATABASE_URL: postgresql+psycopg://rincon_test:test-only-not-a-secret@127.0.0.1:5432/rincon_test
           REDIS_URL: redis://127.0.0.1:6379/15
           INITIALIZE_EMPTY_DATABASE: "true"
+          GOOGLE_CLIENT_ID: smoke-test
+          GOOGLE_CLIENT_SECRET: test-only-not-a-secret
+          GOOGLE_REDIRECT_URI: https://suite.example/auth/callback
         run: |
           docker build -f Dockerfile.api -t rincon-ci-api .
           docker build -f Dockerfile.worker -t rincon-ci-worker .
           trap 'docker rm -f rincon-ci-api rincon-ci-worker >/dev/null 2>&1 || true' EXIT
           export CREDENTIAL_ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
-          runtime=(--network host -e DATABASE_URL -e REDIS_URL -e CREDENTIAL_ENCRYPTION_KEY -e INITIALIZE_EMPTY_DATABASE)
+          runtime=(--network host -e DATABASE_URL -e REDIS_URL -e CREDENTIAL_ENCRYPTION_KEY -e INITIALIZE_EMPTY_DATABASE
+                   -e GOOGLE_CLIENT_ID -e GOOGLE_CLIENT_SECRET -e GOOGLE_REDIRECT_URI)
           docker run -d --name rincon-ci-api "${runtime[@]}" -e PORT=17860 rincon-ci-api
           docker run -d --name rincon-ci-worker "${runtime[@]}" -e PORT=17861 -e IMAGE_WORKER_CONCURRENCY=1 \
             rincon-ci-worker python -m catalog_platform.worker_web
