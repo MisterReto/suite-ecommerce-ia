@@ -388,3 +388,131 @@ def test_regenerated_gallery_retry_and_no_unrelated_changes(tmp_path,monkeypatch
         missing.db.close()
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("status_change", [None, "before_apply", "before_put"])
+def test_exact_draft_image_sync_preserves_status_and_other_products(tmp_path, monkeypatch, store, status_change):
+    import hashlib
+    import io
+    import sys
+    from PIL import Image
+
+    from catalog_platform import reconciliation_images as images
+
+    tenant = "draft-test-catalog"
+    admin = {"platform_tenant": tenant, "email": "admin@example.test"}
+    sku = "QA-SEC-LOCAL"
+    origin = "https://elrincondeasia.com"
+    monkeypatch.setenv("GOOGLE_DRIVE_FOLDER_ID", tenant)
+    database_url = "sqlite:///" + str(tmp_path / "drafts.db")
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("APP_ROLE_MAP", '{"admin@example.test":"admin","editor@example.test":"editor"}')
+    Base.metadata.create_all(engine_for(database_url))
+    with transaction() as db:
+        db.add_all([Product(tenant_id=tenant, sku=code, name=code) for code in (sku, "OTHER-SKU")])
+
+    def picture(color):
+        output = io.BytesIO()
+        Image.new("RGB", (3, 3), color).save(output, "PNG")
+        return output.getvalue()
+
+    original, replacement = picture("red"), picture("blue")
+    original_hash = hashlib.sha256(original).hexdigest()
+    replacement_hash = hashlib.sha256(replacement).hexdigest()
+    old_image = {"id": 15, "src": f"{origin}/wp-content/uploads/rincon-{original_hash}.png"}
+    draft = {**product(18, sku, status="draft"), "images": [old_image], "catalog_visibility": "hidden"}
+    other = {**product(19, "OTHER-SKU", status="draft"), "images": [], "catalog_visibility": "hidden"}
+    shop = Shop([draft, other])
+    media = []
+    cache = {}
+    monkeypatch.setattr(rec.queue, "available", lambda db: True)
+    monkeypatch.setattr(rec.queue, "dispatch", lambda db, job: db.flush())
+    monkeypatch.setattr(rec, "connection", lambda: SimpleNamespace(
+        get=cache.get, setex=lambda key, ttl, value: cache.update({key: value})))
+    monkeypatch.setattr(rec, "account", lambda job: {})
+    drive = SimpleNamespace(close=lambda: None, files=lambda: SimpleNamespace(
+        get_media=lambda fileId, supportsAllDrives: fileId))
+    runtime = SimpleNamespace(_get_drive_service=lambda _: drive)
+    monkeypatch.setitem(sys.modules, "studio_api", SimpleNamespace(runtime=runtime))
+    monkeypatch.setattr(images, "index_images", lambda *_: [{
+        "id": "replacement", "name": f"{sku}_1.png", "mimeType": "image/png",
+        "size": str(len(replacement)), "sha256Checksum": replacement_hash,
+    }])
+
+    class Download:
+        def __init__(self, stream, request, chunksize):
+            assert request == "replacement"
+            stream.write(replacement)
+
+        def next_chunk(self, num_retries):
+            return None, True
+
+    monkeypatch.setattr(images, "MediaIoBaseDownload", Download)
+
+    class WordPress:
+        def get(self, url, params, timeout):
+            return SimpleNamespace(data=media)
+
+        def post(self, url, params, data, headers, timeout):
+            slug = f"rincon-{replacement_hash}"
+            assert params["slug"] == slug and data.read() == replacement
+            item = {"id": 16, "slug": slug, "media_type": "image",
+                    "source_url": f"{origin}/wp-content/uploads/{slug}.png"}
+            media.append(item)
+            if status_change == "before_put":
+                draft["status"] = "publish"
+            return SimpleNamespace(data=item)
+
+    def woo(method, endpoint, data=None, params=None):
+        assert endpoint == "products/18"
+        if method == "PUT":
+            assert data == {"images": [{"id": 16}]}
+            assert draft["status"] == "draft"
+            shop.writes.append((endpoint, data))
+            draft["images"] = [{"id": 16, "src": media[0]["source_url"]}]
+        return draft.copy()
+
+    original_exporter = rec.Exporter
+
+    def with_store(**kwargs):
+        engine = original_exporter(**kwargs)
+        engine.ns.update(shop.ns, wc=woo, wordpress_session=WordPress)
+        return engine
+
+    monkeypatch.setattr(rec, "Exporter", with_store)
+
+    def run(job):
+        claimed = rec.queue.claim("test", job["id"])
+        assert rec.process(claimed, "test")
+        rec.queue.finish(job["id"], "test", True, "Completado")
+
+    with pytest.raises(HTTPException) as denied:
+        api.preview_draft_images(api.DraftImages(sku=sku), {**admin, "email": "editor@example.test"})
+    assert denied.value.status_code == 403
+    preview = api.preview_draft_images(api.DraftImages(sku=sku), admin)
+    run(preview)
+    reviewed = api.details(preview["id"], 0, admin)
+    assert reviewed["draft_sku"] == sku and reviewed["counts"] == {"image_product": 1}
+    row, = reviewed["rows"]
+    assert row["sku"] == sku and row["remote"] == 18 and row["remote_status"] == "draft"
+    assert not shop.writes and not media
+    for approval in (api.Approval(confirm=True, all=True), api.Approval(confirm=True, publications=True)):
+        with pytest.raises(HTTPException) as rejected:
+            api.apply(preview["id"], approval, admin)
+        assert rejected.value.status_code == 422
+
+    approved = api.apply(preview["id"], api.Approval(confirm=True, keys=[row["key"]]), admin)
+    if status_change == "before_apply":
+        draft["status"] = "publish"
+    run(approved)
+    result = api.details(approved["id"], 0, admin)
+    assert shop.items[1] == {**product(19, "OTHER-SKU", status="draft"), "images": [], "catalog_visibility": "hidden"}
+    if status_change:
+        assert not shop.writes and draft["images"] == [old_image]
+        assert result["counts"] == ({"stale": 1} if status_change == "before_apply" else {"image_failed": 1})
+    else:
+        assert shop.writes == [("products/18", {"images": [{"id": 16}]})]
+        assert draft["id"] == 18 and draft["sku"] == sku and draft["status"] == "draft"
+        assert draft["catalog_visibility"] == "hidden" and draft["images"][0]["src"].endswith(replacement_hash + ".png")
+        assert result["counts"] == {"images_updated": 1}

@@ -169,8 +169,11 @@ class GallerySync:
         self.db.execute("INSERT OR REPLACE INTO media_hash VALUES(?,?,?)",(saved["id"],saved["source_url"],digest))
         return saved["id"]
 
-    def apply(self, row, guard):
+    def apply(self, row, guard, *, draft_only=False):
         variation = bool(row["parent"])
+        expected_status = "draft" if draft_only else "publish"
+        if draft_only and (variation or row["kind"]!="simple" or row["remote_status"]!="draft"):
+            raise ValueError("La galería de borrador requiere un producto simple.")
         endpoint = (f"products/{row['parent']}/variations/" if variation else "products/")+str(row["remote"])
         wc = self.ns["wc"]
         field = "image" if variation else "images"
@@ -178,7 +181,8 @@ class GallerySync:
             item = wc("GET",endpoint,params={"context":"edit","_fields":"id,parent_id,sku,type,status,"+field})
             if (item.get("id")!=row["remote"] or norm(item.get("sku"))!=row["remote_sku"]
                     or item.get("parent_id",row["parent"])!=row["parent"]
-                    or (not variation and item.get("type")!=row["kind"]) or item.get("status")!="publish"):
+                    or (not variation and item.get("type")!=row["kind"]) or item.get("status")!=expected_status
+                    or (draft_only and item.get("sku")!=row["sku"])):
                 raise ValueError("La identidad o el estado del producto cambió.")
             return gallery_ids(remote_gallery(item,variation))
         before = gallery_ids(row["before_images"])
@@ -194,4 +198,6 @@ class GallerySync:
         saved = wc("PUT",endpoint,data={field:refs[0] if variation else refs})
         if saved.get("id")!=row["remote"] or gallery_ids(remote_gallery(saved,variation))!=ids:
             raise ValueError("WooCommerce no confirmó el orden de las imágenes.")
+        if draft_only and (saved.get("sku")!=row["sku"] or saved.get("status")!="draft"):
+            raise ValueError("WooCommerce no confirmó el SKU exacto en borrador.")
         return "images_updated"

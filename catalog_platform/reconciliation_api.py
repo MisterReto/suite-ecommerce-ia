@@ -9,7 +9,7 @@ from .catalog import audit
 from .database import transaction
 from .models import AuditLog, GenerationJob, uid
 from .woocommerce_export import connection_status
-from .woocommerce_reconciliation import KIND, read_page, result_view
+from .woocommerce_reconciliation import DRAFT_IMAGES, KIND, read_page, result_view
 
 router = APIRouter(prefix="/reconciliation")
 ACTIVE = ("queued","processing","cancelling")
@@ -20,6 +20,10 @@ class Approval(BaseModel):
     all: bool = False
     publications: bool = False
     keys: list[str] = Field(default_factory=list,max_length=500)
+
+
+class DraftImages(BaseModel):
+    sku: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 def scoped(value):
@@ -36,6 +40,7 @@ def describe(job):
             "counts":job.payload.get("counts",{}),"sync_images":job.payload.get("sync_images",False),
             "field_products":job.payload.get("field_products",0),"sync_fields":job.payload.get("sync_fields",False),
             "image_counts":job.payload.get("image_counts",{}),"pages":job.payload.get("pages",0),
+            "draft_sku":job.payload.get("draft_sku"),
             "finished_at":job.finished_at}
 
 
@@ -46,7 +51,7 @@ def find(db,value,job_id):
     return job
 
 
-def enqueue(value,preview=None,approval=None,sync_images=True,retry_sku="",sync_fields=False):
+def enqueue(value,preview=None,approval=None,sync_images=True,retry_sku="",sync_fields=False,*,draft_sku=""):
     admin(value)
     status = connection_status()
     if not status["configured"]:
@@ -61,16 +66,22 @@ def enqueue(value,preview=None,approval=None,sync_images=True,retry_sku="",sync_
         active = db.scalar(select(GenerationJob).where(GenerationJob.kind==KIND,
             GenerationJob.payload["store"].as_string()==origin,GenerationJob.status.in_(ACTIVE)).limit(1))
         if active:
-            if active.tenant_id==tenant and not preview and not active.payload.get("preview") and active.payload.get("sync_images")==sync_images and active.payload.get("retry_sku","")==retry_sku and active.payload.get("sync_fields",False)==sync_fields:
+            if active.tenant_id==tenant and not preview and not active.payload.get("preview") and active.payload.get("sync_images")==sync_images and active.payload.get("retry_sku","")==retry_sku and active.payload.get("sync_fields",False)==sync_fields and active.payload.get("draft_sku","")==draft_sku:
                 return describe(active)
             raise HTTPException(409,"Ya hay una sincronización en curso para esta tienda.")
-        payload = {"store":origin,"direction":"app_to_store","sync_images":sync_images,"retry_sku":retry_sku,"sync_fields":sync_fields}
+        # Older workers reject this direction before reading or writing the store.
+        payload = {"store":origin,"direction":DRAFT_IMAGES if draft_sku else "app_to_store",
+                   "sync_images":sync_images,"retry_sku":retry_sku,"sync_fields":sync_fields,"draft_sku":draft_sku}
         if preview:
             source = find(db,value,preview)
-            if source.payload.get("direction")!="app_to_store" or source.status!="completed" or source.payload.get("preview"):
+            direction = source.payload.get("direction")
+            if direction not in {"app_to_store",DRAFT_IMAGES} or source.status!="completed" or source.payload.get("preview"):
                 raise HTTPException(409,"Se requiere una vista previa terminada.")
             if not approval.confirm or sum((approval.all,approval.publications,bool(approval.keys)))!=1:
                 raise HTTPException(422,"Confirma la selección o todos los cambios elegibles.")
+            if direction==DRAFT_IMAGES and (len(approval.keys)!=1 or source.payload.get("counts")!={"image_product":1}):
+                raise HTTPException(422,"Selecciona únicamente el borrador revisado.")
+            payload.update(direction=direction,draft_sku=source.payload.get("draft_sku",""))
             payload.update(sync_fields=source.payload.get("sync_fields",False),sync_images=source.payload.get("sync_images",False),retry_sku=source.payload.get("retry_sku",""),preview=preview,pages=source.payload["pages"],all=approval.all,publications=approval.publications,keys=sorted(set(approval.keys)))
             previous = db.scalar(scoped(value).where(GenerationJob.payload["preview"].as_string()==preview)
                                  .order_by(GenerationJob.created_at.desc()).limit(1))
@@ -97,6 +108,11 @@ def preview(value=Depends(context), sync_images:bool=True, retry_sku:str="", syn
     if len(retry_sku)>255:
         raise HTTPException(422,"SKU inválido.")
     return enqueue(value,sync_images=sync_images,retry_sku=retry_sku.strip(),sync_fields=sync_fields)
+
+
+@router.post("/draft-images",status_code=202)
+def preview_draft_images(data: DraftImages, value=Depends(context)):
+    return enqueue(value,draft_sku=data.sku)
 
 
 @router.get("")

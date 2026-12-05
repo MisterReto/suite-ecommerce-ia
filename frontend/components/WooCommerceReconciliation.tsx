@@ -6,7 +6,7 @@ type Api = <T>(path: string, method?: string, body?: unknown) => Promise<T>;
 const fieldLabels: Record<string,string> = {regular_price:"Precio normal",description:"Descripción larga",short_description:"Descripción corta",categories:"Categorías"};
 type Row = { field_warning?: string; field_changes?: Record<string,{current:string;target:string}>; fields_updated?: string[]; key?: string; sku: string; category: string; outcome?: string; remote_status?: string; remote?: number; detail?: string; kind?: string; current_images?: string[]; app_images?: string[]; image_state?: string; published?: boolean };
 type Job = { id: string; store?: string; status: string; progress: number; mode: "preview" | "apply"; message: string;
-  sync_fields?: boolean; field_products?: number; sync_images?: boolean; image_counts?: Record<string, number>; counts: Record<string, number>; rows?: Row[]; more?: boolean };
+  draft_sku?: string | null; sync_fields?: boolean; field_products?: number; sync_images?: boolean; image_counts?: Record<string, number>; counts: Record<string, number>; rows?: Row[]; more?: boolean };
 const base = "/api/woocommerce/reconciliation";
 const labels: Record<string,string> = { product_data:"Actualizar datos del producto", fields_updated:"Datos actualizados", fields_failed:"Falló la actualización de datos", image_product:"Actualizar galería", image_variation:"Actualizar imagen de variante", identical:"Imágenes idénticas", image_skipped:"Imágenes omitidas", image_failed:"Falló la actualización de imágenes", images_updated:"Imágenes actualizadas", match:"Mantener sin cambios", missing:"Crear y publicar",
   publish:"Publicar productos en borrador", created:"Creados y publicados", published_remote:"Publicados en WooCommerce", drafted:"Movidos a borrador", skipped:"Omitidos", remove:"Pasar productos a borrador", publish_local:"Marcar publicado en la app",
@@ -22,6 +22,7 @@ export default function WooCommerceReconciliation({api,online}:{api: Api; online
   const [job,setJob] = useState<Job>();
   const [syncFields,setSyncFields] = useState(true);
   const [syncImages,setSyncImages] = useState(true);
+  const [draftSku,setDraftSku] = useState("");
   const [expanded,setExpanded] = useState("");
   const [page,setPage] = useState(0);
   const [last,setLast] = useState<string | null>(null);
@@ -77,6 +78,9 @@ export default function WooCommerceReconciliation({api,online}:{api: Api; online
     } catch(e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
+  function reviewDraft(sku: string) {
+    return submit(base+"/draft-images",{sku});
+  }
   const canReview = job?.mode==="preview" && job.status==="completed" && !!job.rows;
   const total = Object.values(job?.counts || {}).reduce((n,v)=>n+v,0);
   const available = Object.entries(job?.counts || {}).reduce((n,[k,v])=>n+(eligible(k)?v:0),0);
@@ -88,6 +92,11 @@ export default function WooCommerceReconciliation({api,online}:{api: Api; online
     <label><input type="checkbox" checked={syncImages} onChange={e=>setSyncImages(e.target.checked)} disabled={busy || active(job)}/> Sincronizar imágenes de productos existentes en la próxima vista previa</label>
     <button className="button" disabled={!online || busy || active(job)} onClick={()=>void submit(base+"?sync_fields="+syncFields+"&sync_images="+syncImages)}>Sincronizar catálogo con WooCommerce</button>
     <p className="p-muted">Dirección: app → WooCommerce. Revisa qué se creará, publicará o pasará a borrador en la tienda. Para crear una familia selecciona el padre y todas sus variantes.</p>
+    <div className="p-toolbar">
+      <label>SKU exacto del borrador <input value={draftSku} maxLength={80} onChange={e=>setDraftSku(e.target.value)} disabled={busy || active(job)} /></label>
+      <button className="button secondary" disabled={!online || busy || active(job) || !/^[A-Za-z0-9_-]+$/.test(draftSku.trim())}
+        onClick={()=>void reviewDraft(draftSku.trim())}>Revisar imágenes del borrador</button>
+    </div>
     <p>Última sincronización aplicada: {last ? new Date(last).toLocaleString("es-MX") : "Sin registro"}</p>
     {error && <p role="alert" className="p-alert danger">{error}</p>}
     {job && <>
@@ -95,7 +104,8 @@ export default function WooCommerceReconciliation({api,online}:{api: Api; online
       {active(job) && <><progress max={100} value={job.progress} aria-label="Avance de la sincronización"/>
         <button className="button secondary" disabled={busy || job.status==="cancelling"} onClick={()=>void submit(base+"/"+job.id+"/cancel")}>Cancelar sincronización</button></>}
       {(active(job) || job.status==="failed") && <p role="status">{job.message}</p>}
-      {job.mode==="preview" && job.status==="completed" && <>
+      {job.draft_sku && <p>Galería del borrador <strong>{job.draft_sku}</strong></p>}
+      {job.mode==="preview" && job.status==="completed" && !job.draft_sku && <>
         <p>Registros analizados: {total}. Coincidencias activas: {(counts.match || 0)+statuses+(counts.image_product || 0)+(counts.image_variation || 0)+(counts.identical || 0)+(counts.image_skipped || 0)+(counts.product_data || 0)}.</p>
         <ul><li>Crear y publicar: {counts.missing || 0}</li><li>Pasar productos a borrador: {counts.remove || 0}</li>
           <li>Publicar productos en borrador: {statuses}</li><li>Revisar conflictos: {warnings}</li>
@@ -120,18 +130,25 @@ export default function WooCommerceReconciliation({api,online}:{api: Api; online
           <div><strong>WooCommerce actual</strong>{!row.current_images?.length && <p>Sin imágenes</p>}{row.current_images?.map((src,n)=><img key={n} loading="lazy" referrerPolicy="no-referrer" src={src} alt={n ? "Galería "+(n+1) : "Principal actual"} style={{width:"100%",height:"auto"}}/>)}</div>
           <div><strong>Imágenes de la app</strong>{row.app_images?.map((name,n)=><img key={n} loading="lazy" src={base+"/"+job.id+"/image?page="+page+"&key="+row.key+"&position="+n} alt={name} style={{width:"100%",height:"auto"}}/>)}</div>
         </div>}
-        {job.mode==="apply" && ["fields_failed","image_failed","failed","uncertain","skipped","stale"].includes(row.outcome || "") && <button className="button secondary" disabled={busy} onClick={()=>void submit(base+"?sync_fields="+syncFields+"&sync_images="+syncImages+"&retry_sku="+encodeURIComponent(row.sku))}>Revisar y reintentar {row.sku}</button>}
+        {job.mode==="apply" && ["fields_failed","image_failed","failed","uncertain","skipped","stale"].includes(row.outcome || "") && <button className="button secondary" disabled={busy} onClick={()=>void (job.draft_sku ? reviewDraft(job.draft_sku) : submit(base+"?sync_fields="+syncFields+"&sync_images="+syncImages+"&retry_sku="+encodeURIComponent(row.sku)))}>Revisar y reintentar {row.sku}</button>}
         </div>)}
       {(page>0 || job.more) && <div className="p-toolbar">
         <button disabled={page===0} onClick={()=>setPage(page-1)}>Anterior</button><span>Página {page+1}</span>
         <button disabled={!job.more} onClick={()=>setPage(page+1)}>Siguiente</button></div>}
       {canReview && available>0 && <>
-        {(counts.missing || counts.publish) ? <button className="button" disabled={busy} onClick={()=>{setPublications(true);setConfirm(true);}}>Publicar todos los posibles ({(counts.missing || 0)+(counts.publish || 0)})</button> : null}
-        <label><input type="checkbox" checked={all} onChange={e=>setAll(e.target.checked)}/> Seleccionar todos los cambios elegibles ({available})</label>
+        {!job.draft_sku && <>
+          {(counts.missing || counts.publish) ? <button className="button" disabled={busy} onClick={()=>{setPublications(true);setConfirm(true);}}>Publicar todos los posibles ({(counts.missing || 0)+(counts.publish || 0)})</button> : null}
+          <label><input type="checkbox" checked={all} onChange={e=>setAll(e.target.checked)}/> Seleccionar todos los cambios elegibles ({available})</label>
+        </>}
         <button className="button secondary" disabled={busy || (!all && !keys.length)} onClick={()=>{setPublications(false);setConfirm(true);}}>Revisar selección</button></>}
     </>}
     <dialog ref={dialog} onCancel={()=>setConfirm(false)}>
-      <h3>Confirmar cambios de catálogo</h3><p>Tienda: {job?.store}</p>{job?.sync_fields && <p>Se actualizarán los precios normales, descripciones y categorías mostrados para los SKU seleccionados.</p>}{job?.sync_images && <p>Las imágenes seleccionadas se enviarán de Drive a WooCommerce. Se conservarán los adjuntos anteriores en WordPress.</p>}{publications ? <p>Crear o publicar los {(counts.missing || 0)+(counts.publish || 0)} productos elegibles. Se omitirán las bajas y los conflictos.</p> : <p>Aplicar {all ? available : keys.length} cambios seleccionados. Cada baja seleccionada moverá ese producto a borrador en WooCommerce. Las creaciones y publicaciones seleccionadas se harán en WooCommerce. El catálogo local se conserva.</p>}
+      <h3>{job?.draft_sku ? "Confirmar galería del borrador" : "Confirmar cambios de catálogo"}</h3><p>Tienda: {job?.store}</p>
+      {job?.sync_fields && <p>Se actualizarán los precios normales, descripciones y categorías mostrados para los SKU seleccionados.</p>}
+      {job?.sync_images && <p>Las imágenes seleccionadas se enviarán de Drive a WooCommerce. Se conservarán los adjuntos anteriores en WordPress.</p>}
+      {job?.draft_sku ? <p>Reemplazar la galería de {job.draft_sku} y conservar el producto en borrador.</p> :
+        publications ? <p>Crear o publicar los {(counts.missing || 0)+(counts.publish || 0)} productos elegibles. Se omitirán las bajas y los conflictos.</p> :
+          <p>Aplicar {all ? available : keys.length} cambios seleccionados. Cada baja seleccionada moverá ese producto a borrador en WooCommerce. Las creaciones y publicaciones seleccionadas se harán en WooCommerce. El catálogo local se conserva.</p>}
       <div className="p-toolbar"><button autoFocus onClick={()=>setConfirm(false)}>Volver</button>
         <button className="button" disabled={busy} onClick={()=>job && void submit(base+"/"+job.id+"/apply",{confirm:true,publications,all:!publications && all,keys:all || publications?[]:keys})}>Confirmar y aplicar</button></div>
     </dialog>
