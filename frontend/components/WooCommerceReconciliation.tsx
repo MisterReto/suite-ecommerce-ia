@@ -18,11 +18,11 @@ const labels: Record<string,string> = { product_data:"Actualizar datos del produ
 const eligible = (category: string) => ["remove","missing","publish","image_product","image_variation","product_data"].includes(category);
 const active = (job?: Job) => !!job && ["queued","processing","cancelling"].includes(job.status);
 
-export default function WooCommerceReconciliation({api,online}:{api: Api; online: boolean}) {
+export default function WooCommerceReconciliation({api,online,initialSku="",draftOnly=false}:{api: Api; online: boolean; initialSku?: string; draftOnly?: boolean}) {
   const [job,setJob] = useState<Job>();
   const [syncFields,setSyncFields] = useState(true);
   const [syncImages,setSyncImages] = useState(true);
-  const [draftSku,setDraftSku] = useState("");
+  const [draftSku,setDraftSku] = useState(initialSku);
   const [expanded,setExpanded] = useState("");
   const [page,setPage] = useState(0);
   const [last,setLast] = useState<string | null>(null);
@@ -38,10 +38,10 @@ export default function WooCommerceReconciliation({api,online}:{api: Api; online
   useEffect(() => {
     let live = true;
     if (online) client.current<{job: Job | null; last_sync:string | null}>(base).then(result => {
-      if (live) { setJob(result.job || undefined); setLast(result.last_sync); }
+      if (live) { setJob(!draftOnly || (initialSku && result.job?.draft_sku === initialSku) ? result.job || undefined : undefined); setLast(result.last_sync); }
     }).catch(e => { if (live) setError(e.message); });
     return () => { live=false; };
-  },[online]);
+  },[online,draftOnly,initialSku]);
   const id = job?.id, status = job?.status;
   useEffect(() => {
     if (!id || !online) return;
@@ -87,11 +87,14 @@ export default function WooCommerceReconciliation({api,online}:{api: Api; online
   const counts = job?.counts || {};
   const statuses = counts.publish || 0;
   const warnings = ["conflict","unverified","orphan","family_review","review"].reduce((n,k)=>n+(counts[k] || 0),0);
-  return <section className="p-card" aria-label="Sincronización del catálogo">
+  return <section className="p-card" aria-label={draftOnly ? "Galería de un borrador" : "Sincronización del catálogo"}>
+    {!draftOnly && <><h2>Sincronizar o publicar catálogo</h2>
     <label><input type="checkbox" checked={syncFields} onChange={e=>setSyncFields(e.target.checked)} disabled={busy || active(job)}/> Sincronizar precio normal, descripciones y categorías</label>
     <label><input type="checkbox" checked={syncImages} onChange={e=>setSyncImages(e.target.checked)} disabled={busy || active(job)}/> Sincronizar imágenes de productos existentes en la próxima vista previa</label>
     <button className="button" disabled={!online || busy || active(job)} onClick={()=>void submit(base+"?sync_fields="+syncFields+"&sync_images="+syncImages)}>Sincronizar catálogo con WooCommerce</button>
-    <p className="p-muted">Dirección: app → WooCommerce. Revisa qué se creará, publicará o pasará a borrador en la tienda. Para crear una familia selecciona el padre y todas sus variantes.</p>
+    <p className="p-muted">Dirección: app → WooCommerce. Revisa qué se creará, publicará o pasará a borrador en la tienda. Para crear una familia selecciona el padre y todas sus variantes.</p></>}
+    <h2>Actualizar solo imágenes de un borrador</h2>
+    <p className="p-muted">El producto debe existir como borrador en WooCommerce. Esta acción no cambia su estado, precio ni descripción.</p>
     <div className="p-toolbar">
       <label>SKU exacto del borrador <input value={draftSku} maxLength={80} onChange={e=>setDraftSku(e.target.value)} disabled={busy || active(job)} /></label>
       <button className="button secondary" disabled={!online || busy || active(job) || !/^[A-Za-z0-9_-]+$/.test(draftSku.trim())}
@@ -100,11 +103,12 @@ export default function WooCommerceReconciliation({api,online}:{api: Api; online
     <p>Última sincronización aplicada: {last ? new Date(last).toLocaleString("es-MX") : "Sin registro"}</p>
     {error && <p role="alert" className="p-alert danger">{error}</p>}
     {job && <>
-      <h3>{job.mode==="preview" ? "Vista previa" : "Resultado de sincronización"} · {labels[job.status] || job.status}</h3>
+      <h3 aria-live="polite">{job.mode==="preview" ? "Vista previa" : "Resultado de sincronización"} · {labels[job.status] || job.status}</h3>
       {active(job) && <><progress max={100} value={job.progress} aria-label="Avance de la sincronización"/>
         <button className="button secondary" disabled={busy || job.status==="cancelling"} onClick={()=>void submit(base+"/"+job.id+"/cancel")}>Cancelar sincronización</button></>}
       {(active(job) || job.status==="failed") && <p role="status">{job.message}</p>}
-      {job.draft_sku && <p>Galería del borrador <strong>{job.draft_sku}</strong></p>}
+      {job.draft_sku && <p>Galería del borrador <strong>{job.draft_sku}</strong>
+        {job.mode === "apply" && job.status === "completed" && !!counts.images_updated && " · Imágenes actualizadas sin publicar"}</p>}
       {job.mode==="preview" && job.status==="completed" && !job.draft_sku && <>
         <p>Registros analizados: {total}. Coincidencias activas: {(counts.match || 0)+statuses+(counts.image_product || 0)+(counts.image_variation || 0)+(counts.identical || 0)+(counts.image_skipped || 0)+(counts.product_data || 0)}.</p>
         <ul><li>Crear y publicar: {counts.missing || 0}</li><li>Pasar productos a borrador: {counts.remove || 0}</li>

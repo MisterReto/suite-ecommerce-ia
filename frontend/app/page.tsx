@@ -38,6 +38,7 @@ import { recoverSession } from "@/lib/session-recovery";
 import { ensureApiReady, wakeServices } from "@/lib/service-readiness";
 import DriveClassification from "@/components/DriveClassification";
 import InventoryTools from "@/components/InventoryTools";
+const WooCommerceReconciliation = dynamic(() => import("../components/WooCommerceReconciliation"), { ssr: false, loading: () => <p>Cargando vista previa…</p> });
 const WooCommercePublisher = dynamic(() => import("../components/WooCommercePublisher"), { ssr: false, loading: () => <p>Cargando publicación…</p> });
 const LoyversePublisher = dynamic(() => import("../components/LoyversePublisher"), { ssr: false, loading: () => <p>Cargando Loyverse…</p> });
 const CaptureStudio = dynamic(() => import("../components/CaptureStudio"), { ssr: false, loading: () => <p>Cargando captura…</p> });
@@ -283,16 +284,23 @@ class ApiError extends Error {
 }
 // Envía solicitudes con cookie de mismo origen y timeout; no reintenta automáticamente
 // escrituras o generaciones.
+const CATALOG_PAGE_SIZE = 24;
+
 async function api<T>(
   path: string,
   method = "GET",
   body?: unknown,
   timeout = 90000,
+  signal?: AbortSignal,
 ): Promise<T> {
   if (method !== "GET") await ensureApiReady();
   if (path === "/api/platform/generation/jobs" || path.endsWith("/retry")) wakeServices(true);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  // Relay cancellation without AbortSignal.any, which older Safari lacks.
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, timeout);
   try {
     const response = await fetch(path, {
       method,
@@ -329,11 +337,40 @@ async function api<T>(
       throw new Error(
         "La conexión tardó demasiado. Revisa el estado antes de reintentar.",
       );
+    if (e instanceof TypeError) throw new Error("Se perdió la conexión. Revisa el estado o vuelve a intentar.");
     throw e;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
 }
+// Keep Drive thumbnails off the network until their card is near the viewport.
+function CatalogThumbnail({ imageId, name }: { imageId: string; name: string }) {
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!anchor.current || !("IntersectionObserver" in window)) {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      setVisible(true);
+      observer.disconnect();
+    }, { rootMargin: "160px" });
+    observer.observe(anchor.current);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <span ref={anchor} className="p-catalog-thumbnail">
+      {visible && !failed ? <img src={pictureUrl(imageId)} alt={name} decoding="async" onError={() => setFailed(true)} />
+        : <Package size={48} aria-hidden="true" />}
+    </span>
+  );
+}
+
 // Muestra la etiqueta visual de un estado existente.
 function Badge({ value }: { value: string }) {
   return (
@@ -377,6 +414,10 @@ export default function Platform() {
   const [products, setProducts] = useState<Product[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
+  const [loadedCatalogKey, setLoadedCatalogKey] = useState<string>();
+  const [catalogError, setCatalogError] = useState("");
+  const catalogRequest = useRef<AbortController | null>(null);
+  const currentCatalogKey = useRef("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [dashboard, setDashboard] = useState<Dashboard>();
@@ -404,6 +445,7 @@ export default function Platform() {
   const [imageRole, setImageRole] = useState("gallery");
   const [stock, setStock] = useState(0);
   const [stockReason, setStockReason] = useState("");
+  const [wooDraftSku, setWooDraftSku] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [uncertainChecked, setUncertainChecked] = useState(false);
@@ -414,6 +456,12 @@ export default function Platform() {
   const canEdit = session.authenticated && status.role !== "viewer";
   const isAdmin = status.role === "admin";
   const ready = session.authenticated && status.ready;
+  const catalogVisible = (section === "products" && !captureVisible && !detail && !editing)
+    || (section === "inventory" && inventoryTab === "catalog" && !detail && !editing)
+    || (section === "generate" && !captureVisible && generationTab === "batch" && selectionMode === "selected");
+  const catalogKey = JSON.stringify([query, filter, offset]);
+  currentCatalogKey.current = catalogKey;
+  const catalogLoading = online && loadedCatalogKey !== catalogKey && !catalogError;
   const workerCanQueue = status.worker_can_queue ?? status.worker_ready;
   const stoppableJobs = jobs.filter(job => active(job) && canEdit && (isAdmin || job.actor === session.email));
   // Cambia sección/tab y referencia de navegación del navegador.
@@ -484,12 +532,27 @@ export default function Platform() {
   }, []);
   // Carga la página/selección/filtros actuales del catálogo.
   const loadProducts = useCallback(async () => {
-    const data = await api<{ items: Product[]; total: number }>(
-      `/api/platform/products?q=${encodeURIComponent(query)}&filter=${encodeURIComponent(filter)}&offset=${offset}&limit=50`,
-    );
-    setProducts(data.items);
-    setTotal(data.total);
-  }, [query, filter, offset]);
+    if (currentCatalogKey.current !== catalogKey) return;
+    catalogRequest.current?.abort();
+    const controller = new AbortController();
+    catalogRequest.current = controller;
+    setCatalogError("");
+    try {
+      const data = await api<{ items: Product[]; total: number }>(
+        `/api/platform/products?q=${encodeURIComponent(query)}&filter=${encodeURIComponent(filter)}&offset=${offset}&limit=${CATALOG_PAGE_SIZE}`,
+        "GET", undefined, 15000, controller.signal,
+      );
+      if (controller.signal.aborted || currentCatalogKey.current !== catalogKey) return;
+      setProducts(data.items);
+      setTotal(data.total);
+      setLoadedCatalogKey(catalogKey);
+    } catch (e) {
+      if (controller.signal.aborted || currentCatalogKey.current !== catalogKey) return;
+      setCatalogError((e as Error).message);
+    } finally {
+      if (catalogRequest.current === controller) catalogRequest.current = null;
+    }
+  }, [query, filter, offset, catalogKey]);
   useEffect(() => {
     // Interpreta el hash de navegación para recuperar la sección seleccionada.
     const change = () => {
@@ -511,7 +574,7 @@ export default function Platform() {
         if (tool !== "capture") setGenerationTab(tool);
       }
       if (hash === "inventory" && ["catalog", "count"].includes(tool)) setInventoryTab(tool);
-      if (hash === "more" && ["connections", "jobs", "exchange", "settings", "help", "woocommerce", "loyverse"].includes(tool)) setMoreTab(tool);
+      if (hash === "more" && ["woocommerce-draft", "connections", "jobs", "exchange", "settings", "help", "woocommerce", "loyverse"].includes(tool)) setMoreTab(tool);
       if (hash === "more" && tool === "tools") { setSection("inventory"); setInventoryTab("count"); }
     };
     // Refleja falta de conexión del navegador en la interfaz.
@@ -551,25 +614,25 @@ export default function Platform() {
     };
   }, [reloadBase]);
   useEffect(() => {
-    if (!ready || !online) return;
-    const timer = setTimeout(
-      () => loadProducts().catch((e) => setError(e.message)),
-      250,
-    );
-    return () => clearTimeout(timer);
-  }, [ready, online, loadProducts]);
+    if (!ready || !online || !catalogVisible) return;
+    const timer = setTimeout(() => void loadProducts(), 300);
+    return () => {
+      clearTimeout(timer);
+      catalogRequest.current?.abort();
+    };
+  }, [ready, online, catalogVisible, loadProducts]);
+  const hasActiveJobs = jobs.some(active);
   useEffect(() => {
     if (!ready || !online) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
-    const interval = jobs.some(active) ? 4000 : 60_000;
+    const interval = hasActiveJobs ? 4000 : 60_000;
     let delay = interval;
     const run = async () => {
       if (!document.hidden) {
-        if (jobs.some(active)) wakeServices(true);
+        if (hasActiveJobs) wakeServices(true);
         try {
           await reloadOperations();
-          if (!stopped) await loadProducts();
           delay = interval;
         } catch (e) {
           if (!stopped && e instanceof Error) {
@@ -583,7 +646,7 @@ export default function Platform() {
     };
     void run();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [ready, online, jobs.some(active), reloadOperations, loadProducts]);
+  }, [ready, online, hasActiveJobs, reloadOperations]);
   useEffect(() => {
     setQuote(null);
   }, [selected, selectionMode, category, slots, quantity, automaticReview]);
@@ -654,22 +717,23 @@ export default function Platform() {
     text: `¿Eliminar «${product.name}» (${product.sku}) de la app y de inventario_completo? Se respaldará la hoja. Las imágenes que no use otro producto irán a la papelera si tu cuenta tiene permiso en Google; las demás permanecerán en Drive y te avisaremos. Las imágenes compartidas y el historial se conservan. Sus procesos en cola también se cancelarán.`,
     label: "Eliminar producto",
     action: async () => {
-      const result = await api<{ drive?: { retained_image_ids?: string[] } }>(`/api/platform/products/${product.id}`, "DELETE", { confirm: true, version: product.version, delete_from_drive: true, retain_untrashable_images: true });
+      const result = await api<{ drive?: { retained_image_ids?: string[]; trashed_image_ids?: string[] } }>(`/api/platform/products/${product.id}`, "DELETE", { confirm: true, version: product.version, delete_from_drive: true, retain_untrashable_images: true });
       if (!result.drive) throw new Error("La API no confirmó la eliminación en Drive. Revisa el inventario y usa la misma versión de API y frontend.");
       setDetail(null);
       setEditing(false);
       setProducts(previous => previous.filter(item => item.id !== product.id));
       setSelected(previous => previous.filter(id => id !== product.id));
       setQuote(null);
-      if (products.length === 1 && offset > 0) setOffset(Math.max(0, offset - 50));
+      if (products.length === 1 && offset > 0) setOffset(Math.max(0, offset - CATALOG_PAGE_SIZE));
       await Promise.all([loadProducts(), reloadOperations()]);
       const retained = result.drive.retained_image_ids?.length || 0;
       const retainedNotice = retained === 1
         ? "Se conservó una imagen en Drive porque Google no permite a tu cuenta enviarla a la papelera."
         : `Se conservaron ${retained} imágenes en Drive porque Google no permite a tu cuenta enviarlas a la papelera.`;
-      setNotice(retained
-        ? "Producto eliminado de la app y Sheets. " + retainedNotice
-        : "Producto eliminado de la app y Sheets. Sus imágenes propias se enviaron a la papelera de Drive.");
+      const trashed = result.drive.trashed_image_ids?.length || 0;
+      const mediaNotice = trashed === 1 ? "Una imagen se envió a la papelera de Drive." :
+        trashed > 1 ? `${trashed} imágenes se enviaron a la papelera de Drive.` : "";
+      setNotice(["Producto eliminado de la app y Sheets.", mediaNotice, retained ? retainedNotice : ""].filter(Boolean).join(" "));
     },
   });
   // Confirma los IDs visibles: uno o lote; trabajos creados después no quedan incluidos.
@@ -928,7 +992,7 @@ export default function Platform() {
             </button>
           </div>
         )}
-        {error && (
+        {error && !confirm && (
           <div className="p-alert error" role="alert">
             <CircleAlert size={19} />
             <span>{error}</span>
@@ -964,7 +1028,7 @@ export default function Platform() {
                 attempt(async () => {
                   await reloadBase();
                   await reloadOperations();
-                  await loadProducts();
+                  if (catalogVisible) await loadProducts();
                 })
               }
               aria-label="Actualizar panel"
@@ -1260,9 +1324,16 @@ export default function Platform() {
                       {label}
                     </button>
                   ))}
-                  <span>{total} productos</span>
+                  <span>{loadedCatalogKey === catalogKey && !catalogError ? (total === 1 ? "1 producto" : `${total} productos`) : ""}</span>
                 </div>
-                {products.length ? (
+                {catalogLoading ? (
+                  <div className="inline-loading" role="status"><Loader2 className="spin" size={20} /> Cargando productos…</div>
+                ) : catalogError ? (
+                  <div className="p-alert error" role="alert">
+                    <div><strong>No se pudo cargar el catálogo</strong><p>{catalogError}</p></div>
+                    <button className="button secondary" disabled={!online} onClick={() => void loadProducts()}>Reintentar catálogo</button>
+                  </div>
+                ) : products.length ? (
                   <div
                     className={
                       section === "inventory"
@@ -1284,11 +1355,7 @@ export default function Platform() {
                         {section === "products" && (
                           <div className="p-product-photo">
                             {p.image_id ? (
-                              <img
-                                src={pictureUrl(p.image_id)}
-                                alt={p.name}
-                                loading="lazy"
-                              />
+                              <CatalogThumbnail key={p.image_id} imageId={p.image_id} name={p.name} />
                             ) : (
                               <Package size={48} />
                             )}
@@ -1333,26 +1400,26 @@ export default function Platform() {
                   </div>
                 ) : (
                   <Empty
-                    title="Tu catálogo empieza aquí"
-                    text="Importa tus archivos o Google Sheets desde Más, o crea tu primer producto."
+                    title={query.trim() || filter !== "all" ? "No hay productos que coincidan" : "Tu catálogo empieza aquí"}
+                    text={query.trim() || filter !== "all" ? "Cambia la búsqueda o selecciona otro filtro." : "Importa tus archivos o Google Sheets desde Más, o crea tu primer producto."}
                   />
                 )}
-                {total > 50 && (
+                {!catalogLoading && !catalogError && total > CATALOG_PAGE_SIZE && (
                   <div className="p-pagination">
                     <button
                       className="button secondary"
                       disabled={offset === 0}
-                      onClick={() => setOffset(Math.max(0, offset - 50))}
+                      onClick={() => setOffset(Math.max(0, offset - CATALOG_PAGE_SIZE))}
                     >
                       Anterior
                     </button>
                     <span>
-                      {offset + 1}–{Math.min(offset + 50, total)} de {total}
+                      {offset + 1}–{Math.min(offset + CATALOG_PAGE_SIZE, total)} de {total}
                     </span>
                     <button
                       className="button secondary"
-                      disabled={offset + 50 >= total}
-                      onClick={() => setOffset(offset + 50)}
+                      disabled={offset + CATALOG_PAGE_SIZE >= total}
+                      onClick={() => setOffset(offset + CATALOG_PAGE_SIZE)}
                     >
                       Siguiente
                     </button>
@@ -1373,10 +1440,24 @@ export default function Platform() {
                   Volver al catálogo
                 </button>
                 {detail && isAdmin && !editing && (
-                  <button className="button secondary p-danger" disabled={busy || !online}
-                    onClick={() => deleteProduct(detail.product)}>
-                    <Trash2 size={18} /> Eliminar producto
-                  </button>
+                  <div className="p-toolbar">
+                    {section === "products" && detail.product.product_type === "simple" && <button
+                      className="button secondary" disabled={busy || !online}
+                      onClick={() => {
+                        setWooDraftSku(detail.product.sku);
+                        setMoreTab("woocommerce-draft");
+                        setSection("more");
+                        setDetail(null);
+                        setError("");
+                        location.hash = "more/woocommerce-draft";
+                      }}>
+                      Actualizar solo imágenes del borrador en WooCommerce
+                    </button>}
+                    <button className="button secondary p-danger" disabled={busy || !online}
+                      onClick={() => deleteProduct(detail.product)}>
+                      <Trash2 size={18} /> Eliminar producto
+                    </button>
+                  </div>
                 )}
                 {editing ? (
                   <section className="p-card">
@@ -1957,25 +2038,25 @@ export default function Platform() {
                                 </label>
                               ))}
                           </div>
-                          {total > 50 && (
+                          {total > CATALOG_PAGE_SIZE && (
                             <div className="p-pagination">
                               <button
                                 className="p-link"
                                 disabled={offset === 0}
                                 onClick={() =>
-                                  setOffset(Math.max(0, offset - 50))
+                                  setOffset(Math.max(0, offset - CATALOG_PAGE_SIZE))
                                 }
                               >
                                 Anterior
                               </button>
                               <span>
-                                {offset + 1}–{Math.min(offset + 50, total)} de{" "}
+                                {offset + 1}–{Math.min(offset + CATALOG_PAGE_SIZE, total)} de{" "}
                                 {total}
                               </span>
                               <button
                                 className="p-link"
-                                disabled={offset + 50 >= total}
-                                onClick={() => setOffset(offset + 50)}
+                                disabled={offset + CATALOG_PAGE_SIZE >= total}
+                                onClick={() => setOffset(offset + CATALOG_PAGE_SIZE)}
                               >
                                 Siguiente
                               </button>
@@ -2255,6 +2336,14 @@ export default function Platform() {
             isAdmin={isAdmin} online={online} api={api} />
         )}
 
+        {section === "more" && moreTab === "woocommerce-draft" && isAdmin && session.authenticated && (
+          <>
+            <a className="p-back" href="#products"><ArrowLeft size={18} /> Volver al catálogo</a>
+            <WooCommerceReconciliation key={(session.email || "") + ":" + (session.folder_id || "") + ":" + wooDraftSku}
+              api={api} online={online} initialSku={wooDraftSku} draftOnly />
+          </>
+        )}
+
         {section === "more" && moreTab === "woocommerce" && session.authenticated && (
           <WooCommercePublisher key={(session.email || "") + ":" + (session.folder_id || "")}
             isAdmin={isAdmin} online={online} api={api} />
@@ -2428,15 +2517,10 @@ export default function Platform() {
                               text: `Importar ${preview.rows} filas después de crear copias de respaldo. La fuente se conserva y los SKU existentes se omiten.`,
                               label: "Respaldar e importar",
                               action: async () => {
-                                await api(
-                                  "/api/platform/import/commit",
-                                  "POST",
-                                  {
-                                    confirm: true,
-                                    preview_id: preview.preview_id,
-                                    request_key: crypto.randomUUID(),
-                                  },
-                                );
+                                await durablePost("/api/platform/import/commit", {
+                                  confirm: true,
+                                  preview_id: preview.preview_id,
+                                });
                                 setPreview(null);
                                 await reloadOperations();
                                 setNotice("Importación respaldada y en cola.");
@@ -2861,6 +2945,7 @@ export default function Platform() {
             </span>
             <h2 id="confirm-title">{confirm.title}</h2>
             <p>{confirm.text}</p>
+            {error && <p role="alert" className="p-alert error">{error}</p>}
             {confirm.uncertain && (
               <label className="p-choice">
                 <input
