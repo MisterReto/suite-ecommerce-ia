@@ -36,6 +36,18 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
       args: ["--no-sandbox", "--disable-dev-shm-usage"] });
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: "block" });
     const page = await context.newPage();
+    await page.addInitScript(() => {
+      // Match older Safari: AbortController exists, but AbortSignal.any does not.
+      Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true, writable: true });
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = (input, options) => {
+        const url = new URL(typeof input === "string" ? input : input.url, location.href);
+        if (url.pathname === "/api/platform/products" && url.searchParams.get("q") === "old") {
+          options?.signal?.addEventListener("abort", () => { window.catalogOldRequestAborted = true; }, { once: true });
+        }
+        return originalFetch(input, options);
+      };
+    });
     const errors = []; page.on("pageerror", error => errors.push(error.message));
     const requests = [];
     const controls = [];
@@ -184,6 +196,7 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
       return route.fulfill({ json });
     });
     await page.goto("http://127.0.0.1:23002/", { waitUntil: "networkidle" });
+    assert.equal(await page.evaluate(() => typeof AbortSignal.any), "undefined");
     const nav = page.getByRole("navigation", { name: "Navegación principal" });
     assert.equal(await nav.getByRole("link").count(), 5);
     for (const width of [360, 390, 430]) {
@@ -204,6 +217,7 @@ const asset = { id: "test-asset", image_id: "test-image", product_id: product.id
     assert.ok(releaseOldSearch,"Slow request began before the new search");
     await search.fill("no-match");
     await page.getByRole("heading",{name:"No hay productos que coincidan"}).waitFor();
+    assert.equal(await page.evaluate(() => window.catalogOldRequestAborted),true,"New searches must cancel the older fetch without AbortSignal.any");
     releaseOldSearch();
     assert.equal(await page.getByText("Resultado obsoleto").count(),0);
     assert.equal(catalogReads.filter(q=>q==="no-match").length,1);

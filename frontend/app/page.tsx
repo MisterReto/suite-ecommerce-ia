@@ -296,13 +296,17 @@ async function api<T>(
   if (method !== "GET") await ensureApiReady();
   if (path === "/api/platform/generation/jobs" || path.endsWith("/retry")) wakeServices(true);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  // Relay cancellation without AbortSignal.any, which older Safari lacks.
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, timeout);
   try {
     const response = await fetch(path, {
       method,
       credentials: "same-origin",
       cache: "no-store",
-      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+      signal: controller.signal,
       headers:
         body && !(body instanceof FormData)
           ? { "Content-Type": "application/json" }
@@ -337,6 +341,7 @@ async function api<T>(
     throw e;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
 }
 // Keep Drive thumbnails off the network until their card is near the viewport.
