@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GenerationSounds } from "@/lib/generation-sounds";
 import DriveClassification from "@/components/DriveClassification";
+import { checkUploadBusy, usePhotoRetry } from "@/components/usePhotoRetry";
 import { recoverSession } from "@/lib/session-recovery";
 import { ensureApiReady, wakeServices } from "@/lib/service-readiness";
 import {
@@ -237,6 +238,7 @@ async function api<T>(
         response.ok ? 503 : response.status,
       );
     });
+    checkUploadBusy(path, response, result?.code);
     if (!response.ok)
       throw new ApiError(
         typeof result.detail === "string"
@@ -567,24 +569,26 @@ export default function CaptureStudio({
     }
   };
   // Sube frente/reverso y actualiza la captura sin mezclar respuestas de una foto anterior.
-  const upload = (which: "front" | "back", file: File) =>
-    attempt(async () => {
-      if (file.size > 12_000_000)
-        throw new Error("La foto supera 12 MB. Usa una versión más ligera.");
-      const form = new FormData();
-      form.append("image", file);
-      const result = await api<{ id: string }>("/api/uploads", "POST", form);
-      if (which === "front") {
-        setFront(result.id);
-        setProduct(initial);
-      } else setBack(result.id);
-      const nextFront = which === "front" ? result.id : front;
-      if (nextFront) {
-        const saved = await api<{draft: Draft}>("/api/capture", "POST", {front_id: nextFront, back_id: which === "back" ? result.id : back || null, context});
-        setDraft(saved.draft);
-      } else setDraft(null);
-      setMessage("Foto lista. Analiza el producto o captura sus datos.");
-    });
+  const upload = async (which: "front" | "back", file: File) => {
+    if (file.size > 12_000_000)
+      throw new Error("La foto supera 12 MB. Usa una versión más ligera.");
+    const form = new FormData();
+    form.append("image", file);
+    const result = await api<{ id: string }>("/api/uploads", "POST", form);
+    if (which === "front") {
+      setFront(result.id);
+      setProduct(initial);
+    } else setBack(result.id);
+    const nextFront = which === "front" ? result.id : front;
+    if (nextFront) {
+      const saved = await api<{draft: Draft}>("/api/capture", "POST", {front_id: nextFront, back_id: which === "back" ? result.id : back || null, context});
+      setDraft(saved.draft);
+    } else setDraft(null);
+    setMessage("Foto lista. Analiza el producto o captura sus datos.");
+  };
+  const photoScope = JSON.stringify([signedIn, session.email, session.folder_id || session.folder]);
+  const frontPhoto = usePhotoRetry(photoScope, "Frente", !signedIn || busy, attempt, f => upload("front", f));
+  const backPhoto = usePhotoRetry(photoScope, "Reverso", !signedIn || busy, attempt, f => upload("back", f));
   // Consulta el inventario conectado para revisar fichas existentes.
   const loadCatalog = () =>
     attempt(async () => {
@@ -599,8 +603,12 @@ export default function CaptureStudio({
   // Drive.
   const removePhoto = (which: "front" | "back") => attempt(async () => {
     if (which === "front") {
-      await api("/api/draft", "DELETE"); setFront(undefined); setBack(undefined); setDraft(null); setProduct(initial);
+      await api("/api/draft", "DELETE");
+      frontPhoto.clear();
+      backPhoto.clear();
+      setFront(undefined); setBack(undefined); setDraft(null); setProduct(initial);
     } else {
+      backPhoto.clear();
       setBack(undefined);
       if (front) {
         const r = await api<{draft: Draft}>("/api/capture", "POST", {front_id: front, back_id: null, context});
@@ -829,6 +837,8 @@ export default function CaptureStudio({
                   disabled={busy || !front}
                   onClick={() => attempt(async () => {
                     await api("/api/draft", "DELETE");
+                    frontPhoto.clear();
+                    backPhoto.clear();
                     setFront(undefined);
                     setBack(undefined);
                     setDraft(null);
@@ -881,7 +891,7 @@ export default function CaptureStudio({
                       name="Frente"
                       id={front}
                       disabled={!signedIn || busy}
-                      onUpload={(f) => upload("front", f)}
+                      onUpload={frontPhoto.select}
                       onRemove={() => removePhoto("front")}
                     />
                     <PhotoUpload
@@ -889,10 +899,12 @@ export default function CaptureStudio({
                       optional
                       id={back}
                       disabled={!signedIn || busy}
-                      onUpload={(f) => upload("back", f)}
+                      onUpload={backPhoto.select}
                       onRemove={() => removePhoto("back")}
                     />
                   </div>
+                  {frontPhoto.retry}
+                  {backPhoto.retry}
                   <Field
                     label="¿Algo más que debamos saber?"
                     hint="Sabor, presentación o detalles que no se leen en la foto."

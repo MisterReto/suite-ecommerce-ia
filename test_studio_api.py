@@ -13,7 +13,7 @@ os.environ.setdefault("GOOGLE_REDIRECT_URI", "https://suite.example/auth/callbac
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 import service_entrypoint
 import studio_api as studio
 from creative_pipeline import fallback_brief
@@ -78,6 +78,37 @@ def provider(monkeypatch):
     monkeypatch.setattr(studio, "brief", planner)
     monkeypatch.setattr(studio, "load_style_examples", lambda *a: ([], ""))
     return maker, planner
+
+
+@pytest.mark.parametrize("mode,fmt,orientation", [
+    *(("RGB", "JPEG", orientation) for orientation in range(1, 9)),
+    ("RGBA", "PNG", 6), ("L", "PNG", 1), ("CMYK", "JPEG", 8), ("RGB", "WEBP", 1),
+])
+def test_upload_matches_original_jpeg_bytes(setup, mode, fmt, orientation):
+    client, _ = setup
+    picture = Image.new("RGB", (2531, 413), "skyblue")
+    ImageDraw.Draw(picture).rectangle((33, 23, 156, 177), fill="red")
+    data = io.BytesIO()
+    exif = Image.Exif()
+    exif[274] = orientation
+    picture.convert(mode).save(data, fmt, exif=exif)
+    raw = data.getvalue()
+    with Image.open(io.BytesIO(raw)) as source:
+        reference = ImageOps.exif_transpose(source).convert("RGB")
+        reference.thumbnail((2400, 2400))
+        expected = io.BytesIO()
+        reference.save(expected, "JPEG", quality=92, optimize=True)
+
+    response = client.post("/api/uploads", files={"image": ("test." + fmt.lower(), raw)}, headers=ORIGIN)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["width"], result["height"]) == reference.size
+    preview = client.get("/api/files/" + result["id"])
+    assert preview.status_code == 200
+    assert preview.content == expected.getvalue()
+    with Image.open(io.BytesIO(preview.content)) as decoded:
+        assert decoded.size == reference.size
+        assert decoded.getexif().get(274) in (None, 1)
 
 
 def test_auth_csrf_and_upload_ownership(setup):

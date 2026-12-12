@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import dynamic from "next/dynamic";
 import SingleAttributeFields, { singleAttribute } from "@/components/SingleAttributeFields";
+import { checkUploadBusy, usePhotoRetry } from "@/components/usePhotoRetry";
 import { recoverSession } from "@/lib/session-recovery";
 import { ensureApiReady, wakeServices } from "@/lib/service-readiness";
 import DriveClassification from "@/components/DriveClassification";
@@ -315,6 +316,7 @@ async function api<T>(
         response.ok ? 503 : response.status,
       );
     });
+    checkUploadBusy(path, response, data?.code);
     if (!response.ok)
       throw new ApiError(
         typeof data.detail === "string"
@@ -749,6 +751,11 @@ export default function Platform() {
     setFilter("all");
     go("products");
   };
+  const photoScope = JSON.stringify([session.authenticated, session.email, session.folder_id || session.folder]);
+  const barcodePhoto = usePhotoRetry(photoScope, "Código de barras", busy || !ready, attempt, scan);
+  const referencePhoto = usePhotoRetry(
+    photoScope + ":" + (detail?.product.id || ""), "Foto original", busy || !canEdit, attempt, uploadReference,
+  );
   // Cotiza/confirma o encola el lote de generación seleccionado con deduplicación de
   // intención.
   const batch = () => ({
@@ -1231,6 +1238,7 @@ export default function Platform() {
                     </button>
                   )}
                 </div>
+                {barcodePhoto.retry}
                 <div className="p-chips" aria-label="Filtros">
                   {(section === "inventory"
                     ? [
@@ -1581,6 +1589,7 @@ export default function Platform() {
                               Agregar foto original
                             </button>
                           )}
+                          {canEdit && referencePhoto.retry}
                         </section>
                         <section className="p-card">
                           <small className="p-eyebrow">
@@ -2592,7 +2601,7 @@ export default function Platform() {
         capture="environment"
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f) attempt(() => scan(f));
+          if (f) barcodePhoto.select(f);
           e.target.value = "";
         }}
       />
@@ -2604,7 +2613,7 @@ export default function Platform() {
         capture="environment"
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f) attempt(() => uploadReference(f));
+          if (f) referencePhoto.select(f);
           e.target.value = "";
         }}
       />

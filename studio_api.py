@@ -394,7 +394,8 @@ async def upload(request: Request, image: UploadFile = File(), value=Depends(edi
     try:
         checked_image_type(image.filename, raw)
         with Image.open(io.BytesIO(raw)) as source:
-            picture = ImageOps.exif_transpose(source).convert("RGB")
+            ImageOps.exif_transpose(source, in_place=True)
+            picture = source if source.mode == "RGB" else source.convert("RGB")
             picture.thumbnail((2400, 2400))
             path = f"/tmp/{value['file_namespace']}_upload_{secrets.token_hex(12)}.jpg"
             picture.save(path, "JPEG", quality=92, optimize=True)

@@ -111,6 +111,7 @@ class SecurityMiddleware:
         self.app, self.sessions = app, sessions
         self.limiter = WindowLimiter()
         self.busy, self.lock = 0, Lock()
+        self.upload_slot = Lock()
         self.expire = expire or (lambda key: self.sessions().pop(key, None))
         self.restore = restore
 
@@ -190,6 +191,19 @@ class SecurityMiddleware:
         if (upload or user_file) and not session:
             return await JSONResponse({"error": "Conecta Google Drive antes de subir imágenes."}, status_code=401)(scope, receive, send)
         maximum = 12_100_000 if upload else 2_100_000 if path == "/api/platform/import/file" else 2_000_000 if internal else 512_000
+        limited_upload = upload and method == "POST"
+        # Admite la foto antes de leer el cuerpo y conserva su cupo hasta liberar los búferes.
+        if limited_upload and not self.upload_slot.acquire(blocking=False):
+            return await JSONResponse({"code": "upload_busy", "error": "Ya hay una foto subiéndose. Reintenta en un segundo."},
+                status_code=429, headers={"retry-after": "1"})(scope, receive, send)
+        try:
+            await self._dispatch_with_body_limit(request, receive, send, maximum)
+        finally:
+            if limited_upload:
+                self.upload_slot.release()
+
+    async def _dispatch_with_body_limit(self, request, receive, send, maximum):
+        scope, path, method = request.scope, request.url.path, request.method
         raw = bytearray()
         if method in {"POST", "PUT", "PATCH"}:
             try:
