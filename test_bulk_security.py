@@ -85,6 +85,61 @@ class SecurityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await c.post("/probe", content=chunks())).status_code, 413)
                 self.assertEqual((await c.post("/api/uploads", content=b"image")).status_code, 401)
 
+    async def test_busy_upload_rejects_before_body_read_and_cancellation_releases_slot(self):
+        body_started = asyncio.Event()
+
+        async def held_body():
+            body_started.set()
+            yield b"photo"
+            await asyncio.Event().wait()
+
+        async def rejected_body():
+            self.fail("An over-capacity upload must not read the body")
+            yield b"photo"
+
+        sessions = {"test": {"expires_at": float("inf")}}
+        transport = httpx.ASGITransport(app=self.build_app(sessions))
+        headers = {"origin": "https://suite.example", "cookie": "session_id=test"}
+        with patch.dict(os.environ, {"RENDER_EXTERNAL_URL": "https://suite.example"}):
+            async with httpx.AsyncClient(transport=transport, base_url="https://suite.example", headers=headers) as client:
+                task = asyncio.create_task(client.post("/api/uploads", content=held_body()))
+                try:
+                    async with asyncio.timeout(5):
+                        await body_started.wait()
+                        response = await client.post("/api/uploads", content=rejected_body())
+                        self.assertEqual(response.status_code, 429)
+                        self.assertEqual(response.json()["code"], "upload_busy")
+                        self.assertEqual(response.headers["retry-after"], "1")
+                        self.assertEqual(response.headers["cache-control"], "no-store")
+                        self.assertEqual((await client.get("/probe")).status_code, 200)
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                        response = await client.post("/api/uploads", headers={"content-length": "12100001"})
+                        self.assertEqual(response.status_code, 413)
+                        self.assertEqual((await client.post("/api/uploads", content=b"photo")).status_code, 200)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    async def test_upload_slot_released_when_handler_raises(self):
+        app = FastAPI()
+        sessions = {"test": {"expires_at": float("inf")}}
+        app.add_middleware(SecurityMiddleware, sessions=lambda: sessions)
+
+        @app.post("/api/uploads")
+        async def upload(request: Request):
+            if await request.body() == b"fail":
+                raise RuntimeError("synthetic failure")
+            return {"ok": True}
+
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        headers = {"origin": "https://suite.example", "cookie": "session_id=test"}
+        with patch.dict(os.environ, {"RENDER_EXTERNAL_URL": "https://suite.example"}):
+            async with httpx.AsyncClient(transport=transport, base_url="https://suite.example", headers=headers) as client:
+                self.assertEqual((await client.post("/api/uploads", content=b"fail")).status_code, 500)
+                self.assertEqual((await client.post("/api/uploads", content=b"photo")).status_code, 200)
+
     async def test_session_cache_disabled(self):
         with patch.dict(os.environ, {"RENDER_EXTERNAL_URL": "https://suite.example"}):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.build_app({"sid": {"email": "test"}})), base_url="https://suite.example", cookies={"session_id": "sid"}) as c:
