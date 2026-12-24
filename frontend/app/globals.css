@@ -1071,7 +1071,7 @@ label:has(input:disabled) {
   color: #a78fa7;
   margin-top: 2px;
 }
-.save-bar > .button {
+.save-actions > .button {
   flex-shrink: 0;
 }
 .notice,
@@ -1610,7 +1610,7 @@ details p {
   .save-bar {
     padding: 18px;
   }
-  .save-bar > .button {
+  .save-actions > .button {
     font-size: 0.76rem;
   }
   .usage-grid {
@@ -2065,7 +2065,7 @@ details p {
   .save-bar p {
     font-size: 0.74rem;
   }
-  .save-bar > .button {
+  .save-actions > .button {
     width: 100%;
     font-size: 0.83rem;
   }
@@ -4066,3 +4066,43 @@ details p {
 }
 .photo-retry > span { flex: 1 1 100%; font-size: .85rem; }
 .photo-retry .button { min-height: 44px; }
+
+.save-actions {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  flex: 0 1 365px;
+}
+.save-actions > .button { width: 100%; min-height: 44px; }
+.save-actions small, .woo-error { font-size: .76rem; text-align: center; color: #694e69; }
+.woo-error { color: #a21932; overflow-wrap: anywhere; }
+.button.woo-button { background: #720eec; color: white; }
+.button.woo-button:hover:not(:disabled) { background: #5007aa; }
+.woo-button img { flex: none; }
+.woo-link { color: #17633e; background: #e7f7ee; }
+.woo-review {
+  margin: auto;
+  border: 0;
+  border-radius: 16px;
+  width: min(420px, calc(100% - 32px));
+  padding: 24px;
+  color: inherit;
+  font: inherit;
+  font-size: .88rem;
+  overflow-wrap: anywhere;
+}
+.woo-review::backdrop { background: #28112c80; }
+.woo-review h2 { font-size: 1.05rem; margin-bottom: 14px; }
+.woo-review dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 16px 0; }
+.woo-review dt { color: #705a73; }
+.woo-review dd { text-align: right; margin: 0; font-weight: 500; }
+.save-bar .woo-review p { color: #604861; font-size: .8rem; margin: 8px 0; }
+.woo-review > div { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
+.woo-review button { flex: 1 1 auto; }
+@media (max-width: 760px) {
+  .save-actions { flex: none; width: 100%; }
+  .save-actions .woo-button { padding-inline: 10px; text-wrap: balance; }
+}
+@media (max-width: 419px) {
+  .save-actions .woo-button > span { max-width: 18ch; }
+}

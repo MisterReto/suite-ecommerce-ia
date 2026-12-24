@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GenerationSounds } from "@/lib/generation-sounds";
+import { PublicationReview, PublicationStatus, usePublication, type Publication, type WooJob, type WooReview } from "./CapturePublication";
 import DriveClassification from "@/components/DriveClassification";
 import { checkUploadBusy, usePhotoRetry } from "@/components/usePhotoRetry";
 import { recoverSession } from "@/lib/session-recovery";
@@ -96,6 +97,7 @@ type Draft = {
   cover_id?: string;
   cover_message?: string;
   saved?: string;
+  woo?: Publication;
   variant_report?: string;
   variant_recommendation?: string;
   identity_review?: IdentityReview;
@@ -190,6 +192,11 @@ const slots = [
 const fileUrl = (id: string) => "/api/files/" + encodeURIComponent(id);
 // Incluye Deteniendo entre trabajos activos para evitar otra generación mientras termina la
 // llamada actual.
+async function readPublication(id: string) {
+  const { job } = await api<{ job: WooJob }>("/api/woocommerce/jobs/" + encodeURIComponent(id));
+  return job;
+}
+
 const activeJob = (job?: Job | null) =>
   !!job && ["queued", "running", "cancelling"].includes(job.status);
 
@@ -350,12 +357,14 @@ function PhotoUpload({
 // Conserva la secuencia capturar, identificar, revisar, generar y guardar del flujo aceptado.
 export default function CaptureStudio({
   embedded = false,
+  canPublish = false,
   initialSection = "studio",
   onOpenProduct,
   onSaved,
   onSessionChange,
 }: {
   embedded?: boolean;
+  canPublish?: boolean;
   initialSection?: string;
   onOpenProduct?: (id: string) => void;
   onSaved?: () => void;
@@ -405,7 +414,13 @@ export default function CaptureStudio({
     tags: product.tags.split(",").map(tag => tag.trim()).filter(Boolean) }), [product.category, product.subcategory, product.tags]);
   const changeClassification = useCallback((value: { category: string; subcategory: string; tags: string[] }) =>
     setProduct(previous => ({ ...previous, ...value, tags: value.tags.join(", ") })), []);
-  const busy = posting || activeJob(job);
+  const [wooReview, setWooReview] = useState<WooReview>();
+  const [wooError, setWooError] = useState("");
+  const [reviewing, setReviewing] = useState(false);
+  const woo = usePublication(canPublish ? draft?.woo?.job_id : undefined, readPublication);
+  const saving = activeJob(job) && job?.label === "Guardando en Drive";
+  const busy = posting || activeJob(job) || woo.publishing;
+  useEffect(() => { setWooError(""); setWooReview(undefined); }, [draft?.revision]);
   const signedIn = session.authenticated;
   const imageCount = Object.keys(draft?.images || {}).length;
   const allApproved =
@@ -568,6 +583,37 @@ export default function CaptureStudio({
       if (result.job?.status === "failed") setError(result.job.message);
     }
   };
+  const reviewPublication = () => attempt(async () => {
+    setWooError("");
+    setReviewing(true);
+    try {
+      const current = draft?.saved ? draft : await persist();
+      const result = await api<WooReview>("/api/woocommerce/capture/preview", "POST",
+        { revision: current.revision, sku: current.product.sku });
+      setWooReview(result);
+    } catch (e) {
+      setWooError((e as Error).message);
+    } finally {
+      setReviewing(false);
+    }
+  });
+  const confirmPublication = () => attempt(async () => {
+    if (!wooReview) return;
+    setWooReview(undefined);
+    setWooError("");
+    try {
+      if (draft?.saved) {
+        const result = await api<{ job: WooJob }>("/api/woocommerce/capture/retry", "POST",
+          { token: wooReview.token, confirm: true });
+        setDraft(d => d?.revision === draft.revision ? { ...d, woo: { job_id: result.job.id } } : d);
+      } else {
+        await run("/api/save", { confirm: true, woo_token: wooReview.token });
+      }
+    } catch (e) {
+      setWooError((e as Error).message);
+      await refresh();
+    }
+  });
   // Sube frente/reverso y actualiza la captura sin mezclar respuestas de una foto anterior.
   const upload = async (which: "front" | "back", file: File) => {
     if (file.size > 12_000_000)
@@ -1532,29 +1578,50 @@ export default function CaptureStudio({
                     </p>
                   </div>
                 </div>
-                <button
-                  className="button primary"
-                  disabled={
-                    busy ||
-                    !signedIn ||
-                    !front ||
-                    !product.name ||
-                    !product.sku ||
-                    !allApproved ||
-                    !!draft?.saved || draft?.identity_review?.status === "duplicate"
-                  }
-                  onClick={() =>
-                    attempt(async () => {
-                      await persist();
-                      await run("/api/save", { confirm: true });
-                    })
-                  }
-                >
-                  <Check size={17} />
-                  {draft?.saved
-                    ? "Guardado en Drive"
-                    : "Guardar producto en Drive"}
-                </button>
+                <section className="save-actions">
+                  <button
+                    className="button primary"
+                    disabled={
+                      busy ||
+                      !signedIn ||
+                      !front ||
+                      !product.name ||
+                      !product.sku ||
+                      !allApproved ||
+                      !!draft?.saved || draft?.identity_review?.status === "duplicate"
+                    }
+                    onClick={() =>
+                      attempt(async () => {
+                        await persist();
+                        await run("/api/save", { confirm: true });
+                      })
+                    }
+                  >
+                    <Check size={17} />
+                    {draft?.saved
+                      ? "Guardado en Drive"
+                      : "Guardar producto en Drive"}
+                  </button>
+                  {canPublish && (!draft?.saved || draft.woo) && <>
+                    <PublicationStatus link={woo.link}
+                      progress={saving ? "Guardando en Drive" : woo.publishing ? woo.warning || "Publicando en WooCommerce" :
+                        reviewing ? "Verificando producto…" : ""}
+                      error={wooError || (draft?.woo && (woo.failure || draft.woo.error || (!draft.woo.job_id && "Publicación pendiente.")) ?
+                        "Guardado en Drive. " + (woo.failure || draft.woo.error || "Publicación pendiente.") : "")} />
+                    {!woo.link && !saving && !woo.publishing && !reviewing && (
+                      <button className="button woo-button"
+                        disabled={busy || !signedIn || !front || !product.name || !product.sku || !allApproved ||
+                          !imageCount || draft?.identity_review?.status === "duplicate"}
+                        onClick={reviewPublication}>
+                        <img src="/woo-white.svg" alt="" width="42" height="11" />
+                        <span>{draft?.saved ? "Reintentar publicación" : "Guardar y publicar en WooCommerce"}</span>
+                      </button>
+                    )}
+                    {!draft?.saved && !imageCount && <small>Genera y aprueba al menos una imagen para publicar.</small>}
+                    {wooReview && <PublicationReview review={wooReview} retry={!!draft?.saved}
+                      cancel={() => setWooReview(undefined)} confirm={confirmPublication} />}
+                  </>}
+                </section>
                 {draft?.sync_status === "pending_repair" && <div className="notice compact"><p>{draft.sync_error}</p><button className="button secondary small" disabled={busy} onClick={() => attempt(async () => { await run("/api/capture-sync"); })}>Reparar catálogo maestro</button></div>}
               </div>
             </>

@@ -1195,7 +1195,7 @@ export default function Platform() {
         )}
 
         <div hidden={!((captureVisible && (section === "products" || section === "generate")) || (section === "generate" && !ready) || (section === "more" && moreTab === "settings") || ((section === "products" || (section === "inventory" && inventoryTab === "catalog")) && !ready && !loading && session.authenticated))}>
-          <CaptureStudio embedded initialSection={section === "more" ? "settings" : !captureVisible && (section === "products" || section === "inventory") ? "catalog" : "studio"}
+          <CaptureStudio embedded canPublish={isAdmin} initialSection={section === "more" ? "settings" : !captureVisible && (section === "products" || section === "inventory") ? "catalog" : "studio"}
             onOpenProduct={id => { setCaptureVisible(false); go("products"); attempt(() => openProduct(id)); }}
             onSessionChange={data => setSession(previous => ({...previous, authenticated: data.authenticated, email: data.email, gemini_configured: data.gemini_configured, folder: data.folder, folder_id: data.folder_id}))}
             onSaved={() => { if (ready) loadProducts().catch(e => setError(e.message)); }} />
