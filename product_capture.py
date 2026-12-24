@@ -357,10 +357,11 @@ class ProductCapture:
                 sku, kind, parent, name, brand, size, attribute, value, price, category,
                 subcategory, tags, short, long, code, mode, title, cover_token, request)
             if woo_review:
-                from catalog_platform.woocommerce_capture import snapshot
+                from catalog_platform.woocommerce_capture import apply_local_stock, snapshot
                 publication = snapshot(session, current, record, parent_row, images)
                 if publication != woo_review["source"]:
                     raise ValueError("La captura cambió. Revisa la publicación otra vez.")
+                apply_local_stock(record, publication, woo_review["local_stock"])
             if current:
                 current.pop("woo_capture", None)
             uploaded = {}
@@ -377,7 +378,9 @@ class ProductCapture:
                         item["id"] = uploaded.get(item["name"])
                         if not item["id"]:
                             raise ValueError("Drive no confirmó una imagen aprobada.")
-                    current["woo_capture"] = {"source": publication, "store": woo_review["store"]}
+                    target = woo_review["targets"][1]
+                    current["woo_capture"] = {"source": publication, "store": woo_review["store"],
+                                              "existing_id": target[0] if target else None}
                 current["save_phase"] = "saving"
                 try:
                     checkpoint(session, current)

@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GenerationSounds } from "@/lib/generation-sounds";
-import { PublicationReview, PublicationStatus, usePublication, type Publication, type WooJob, type WooReview } from "./CapturePublication";
+import { PublicationReview, PublicationStatus, usePublication, type Publication, type StockApproval, type WooJob, type WooReview } from "./CapturePublication";
 import DriveClassification from "@/components/DriveClassification";
 import { checkUploadBusy, usePhotoRetry } from "@/components/usePhotoRetry";
 import { recoverSession } from "@/lib/session-recovery";
@@ -597,17 +597,17 @@ export default function CaptureStudio({
       setReviewing(false);
     }
   });
-  const confirmPublication = () => attempt(async () => {
+  const confirmPublication = (approval: StockApproval) => attempt(async () => {
     if (!wooReview) return;
     setWooReview(undefined);
     setWooError("");
     try {
       if (draft?.saved) {
         const result = await api<{ job: WooJob }>("/api/woocommerce/capture/retry", "POST",
-          { token: wooReview.token, confirm: true });
+          { token: wooReview.token, confirm: true, stock_confirmed: approval.stock_confirmed });
         setDraft(d => d?.revision === draft.revision ? { ...d, woo: { job_id: result.job.id } } : d);
       } else {
-        await run("/api/save", { confirm: true, woo_token: wooReview.token });
+        await run("/api/save", { confirm: true, woo_token: wooReview.token, ...approval });
       }
     } catch (e) {
       setWooError((e as Error).message);

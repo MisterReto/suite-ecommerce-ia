@@ -109,6 +109,8 @@ class Settings(BaseModel):
 class Save(BaseModel):
     confirm: bool
     woo_token: str | None = Field(default=None, min_length=64, max_length=64)
+    stock_confirmed: bool = Field(default=False, strict=True)
+    local_stock: int | None = Field(default=None, strict=True, ge=0, le=1_000_000)
 
 
 # Valida/restaura la sesión antes de usar fotos, configuración o borrador.
@@ -824,7 +826,8 @@ def save(data: Save, request: Request, value=Depends(editor)):
     review = None
     if data.woo_token:
         from catalog_platform.woocommerce_capture import confirmed
-        review = confirmed(value, current, data.woo_token, retry=False)
+        review = confirmed(value, current, data.woo_token, retry=False,
+                           stock_confirmed=data.stock_confirmed, local_stock=data.local_stock)
 
     def write(update):
         from catalog_platform import capture_bridge

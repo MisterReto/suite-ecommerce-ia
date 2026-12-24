@@ -19,6 +19,8 @@ async function exercise(browser, width, scenario) {
       attribute: "Sabor", attribute_value: "Chile", attributes: {}, uncertain_fields: []},
     images: {"1_hd": {id: "photo", approved: scenario !== "invalid", message: "", history: []}}};
   let saves = 0, retries = 0, polls = 0, reviews = 0;
+  const unmanaged = scenario === "unmanaged";
+  const existing = scenario === "existing" || unmanaged;
   const url = "https://elrincondeasia.com/product/ramen/";
   await page.route("**/*", async route => {
     const req = route.request(), u = new URL(req.url()), p = u.pathname;
@@ -39,15 +41,22 @@ async function exercise(browser, width, scenario) {
       assert.equal(body().sku, "000123");
       reviews++;
       json = {token: "x".repeat(64), name: draft.product.name, price: "38.50", sku: "000123",
-        stock: 0, store: "https://elrincondeasia.com", status: saves ? "draft" : scenario === "existing" ? "publish" : "new"};
+        stock: unmanaged ? null : existing || saves ? 37 : 0,
+        current_stock: existing || saves ? {manage_stock: !unmanaged, stock_quantity: unmanaged ? null : 37,
+          stock_status: "instock", backorders: "no"} : null,
+        local_stock: unmanaged ? null : existing ? 37 : 0, review_stock: unmanaged || !!saves,
+        store: "https://elrincondeasia.com", status: saves ? "draft" : existing ? "publish" : "new"};
     } else if (p === "/api/save") {
       assert.equal(body().woo_token, "x".repeat(64));
+      assert.equal(body().stock_confirmed, unmanaged);
+      assert.equal(body().local_stock, unmanaged ? 8 : undefined);
       saves++;
       json = {job: {id: "save", status: "queued", label: "Guardando en Drive", progress: 0}};
     } else if (p === "/api/jobs/save") {
       draft.saved = "Guardado"; draft.woo = {job_id: "first"};
       json = {draft, job: {id: "save", status: "completed", label: "Guardando en Drive", progress: 100}};
     } else if (p === "/api/woocommerce/capture/retry") {
+      assert.equal(body().stock_confirmed, true);
       retries++;
       assert.equal(body().confirm, true);
       draft.woo = {job_id: "second"};
@@ -79,12 +88,20 @@ async function exercise(browser, width, scenario) {
     await dialog.waitFor();
     const text = await dialog.innerText();
     for (const expected of ["Ramen de chile", "000123", "$38.50 MXN", "https://elrincondeasia.com",
-        scenario === "existing" ? "Publicado" : "Nuevo"]) assert(text.includes(expected), text);
+        existing ? "Publicado" : "Nuevo", "Stock actual en WooCommerce", "Stock propuesto en WooCommerce"]) assert(text.includes(expected), text);
+    if (existing) assert(text.includes(unmanaged ? "Sin gestión de cantidad" : "37 · Sin cambios"));
     assert(await dialog.evaluate(e => e.scrollWidth <= e.clientWidth));
     await button("Cancelar").click();
     assert.equal(saves, 0);
     await woo.click();
-    await dialog.getByRole("button", {name: scenario === "existing" ? "Actualizar publicación" : "Crear y publicar"})
+    if (unmanaged) {
+      const update = button("Actualizar publicación");
+      assert(await update.isDisabled());
+      await dialog.getByRole("spinbutton").fill("8");
+      assert(await update.isDisabled());
+      await dialog.getByRole("checkbox").check();
+    }
+    await dialog.getByRole("button", {name: existing ? "Actualizar publicación" : "Crear y publicar"})
       .evaluate(el => {el.click(); el.click();});
     await card.getByText("Guardando en Drive").waitFor();
     await card.getByText("Publicando en WooCommerce").waitFor();
@@ -92,6 +109,8 @@ async function exercise(browser, width, scenario) {
     if (scenario === "retry") {
       await button("Reintentar publicación").click();
       await dialog.getByText("Borrador").waitFor();
+      assert(await button("Actualizar y publicar").isDisabled());
+      await dialog.getByRole("checkbox").check();
       await button("Actualizar y publicar").click();
     }
     const link = card.getByRole("link", {name: /Producto publicado/});
@@ -110,7 +129,7 @@ async function exercise(browser, width, scenario) {
 (async () => {
   const browser = await chromium.launch({executablePath: process.env.TEST_CHROMIUM_PATH, args: ["--no-sandbox"]});
   try {
-    await Promise.all([[360, "retry"], [390, "new"], [1366, "existing"], [430, "invalid"], [1280, "editor"]]
+    await Promise.all([[360, "retry"], [390, "new"], [375, "unmanaged"], [1366, "existing"], [430, "invalid"], [1280, "editor"]]
       .map(([w, scenario]) => exercise(browser, w, scenario)));
   } finally { await browser.close(); }
 })().catch(e => {console.error(e); process.exitCode = 1;});

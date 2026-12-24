@@ -6,6 +6,8 @@ import time
 import pytest
 import requests
 
+from catalog_capture import prepare_capture_updates
+from inventory_schema import MASTER_COLUMNS
 from catalog_platform import capture_bridge, worker
 from catalog_platform.database import transaction
 from catalog_platform.models import GenerationJob
@@ -14,6 +16,20 @@ from test_woocommerce_api import publication
 from test_woocommerce_colab import store
 
 BASE = "/api/woocommerce/capture/"
+INVENTORY = {"manage_stock": True, "stock_quantity": 37, "stock_status": "instock", "backorders": "notify"}
+
+
+def assert_sheet_quantity(record, expected):
+    updates = prepare_capture_updates([], record)
+    row = next(update["values"][0] for update in updates
+               if len(update["values"][0]) == 21 and update["values"][0][MASTER_COLUMNS.index("sku")] == record["sku"])
+    assert row[MASTER_COLUMNS.index("Existencias")] == expected
+
+
+def assert_no_inventory_updates(calls):
+    for call in calls:
+        if call["method"] in ("PUT", "PATCH"):
+            assert INVENTORY.keys().isdisjoint(call["body"]), call
 
 
 @pytest.fixture
@@ -58,8 +74,8 @@ def review(client, status=200):
     return response.json()
 
 
-def save(client, token):
-    response = client.post("/api/save", json={"confirm": True, "woo_token": token}, headers=ORIGIN)
+def save(client, token, **approval):
+    response = client.post("/api/save", json={"confirm": True, "woo_token": token, **approval}, headers=ORIGIN)
     assert response.status_code == 202, response.text
     for _ in range(200):
         result = client.get("/api/jobs/" + response.json()["job"]["id"]).json()
@@ -84,18 +100,25 @@ def test_review_and_publish_exact_sku(capture, status):
     products["other"] = {"sku": "other", "name": "untouched", "id": 613}
     if status != "new":
         products["S1"] = dict(id=33, sku="S1", type="simple", status=status,
-                              permalink="https://elrincondeasia.com/product/ramen/")
+                              permalink="https://elrincondeasia.com/product/ramen/", **INVENTORY)
     result = review(client)
     assert (result["status"], result["name"], result["sku"], result["price"], result["store"]) == (
         status, "Ramen", "S1", "35.00", "https://elrincondeasia.com")
     assert not rows and all(c["method"] == "GET" for c in calls)
+    expected = 0 if status == "new" else 37
+    assert result["current_stock"] == (None if status == "new" else INVENTORY)
+    assert result["stock"] == result["local_stock"] == expected
+    assert not result["review_stock"]
     publication = save(client, result["token"])
+    assert_sheet_quantity(rows[0], expected)
     assert publication["job_id"], publication
     assert len(rows) == 1 and all(c["method"] == "GET" for c in calls)
     with transaction() as db:
         payload = db.get(GenerationJob, publication["job_id"]).payload
         assert [i["id"] for i in payload["source"]["ARCHIVOS"]] == ["id-S1_1_hd.jpg"]
         assert "referencia" not in str(payload)
+        assert payload["options"]["stock"] == (status == "new")
+        assert payload["source"]["SIMPLES"]["S1"]["Existencias"] == expected
     job = run(client, publication["job_id"])
     assert job["status"] == "completed", job
     assert job["product_url"].startswith("https://elrincondeasia.com/")
@@ -103,7 +126,10 @@ def test_review_and_publish_exact_sku(capture, status):
         assert job["product_url"].endswith("/product/ramen/") and products["S1"]["id"] == 33
     product = products["S1"]
     assert product["status"] == "publish" and product["regular_price"] == "35.00"
-    assert product["stock_quantity"] == 0 and product["manage_stock"]
+    assert product["stock_quantity"] == expected and product["manage_stock"]
+    assert_no_inventory_updates(calls)
+    if status != "new":
+        assert INVENTORY.items() <= product.items()
     assert product["images"] == [{"id": 33}] and product["categories"]
     assert product["description"] == "Descripción" and product["short_description"] == "Resumen"
     assert products["other"] == {"sku": "other", "name": "untouched", "id": 613}
@@ -127,9 +153,13 @@ def test_ambiguous_create_retry_without_second_save(capture, monkeypatch):
     failed = run(client, job["job_id"])
     assert failed["status"] == "failed" and failed["uncertain"] and not failed["product_url"], failed
     assert products["S1"]["status"] == "draft"
+    products["S1"].update(INVENTORY)  # Another system received stock after the lost response.
     result = review(client)
+    assert result["stock"] == 37 and result["local_stock"] == 0 and result["review_stock"]
     assert result["status"] == "draft"
     body = {"confirm": True, "token": result["token"]}
+    assert client.post(BASE + "retry", json=body, headers=ORIGIN).status_code == 409
+    body["stock_confirmed"] = True
     retry = client.post(BASE + "retry", json=body, headers=ORIGIN)
     assert retry.status_code == 202, retry.text
     job_id = retry.json()["job"]["id"]
@@ -137,6 +167,8 @@ def test_ambiguous_create_retry_without_second_save(capture, monkeypatch):
     completed = run(client, job_id)
     assert completed["status"] == "completed", completed
     assert len(rows) == len(products) == 1 and products["S1"]["status"] == "publish"
+    assert INVENTORY.items() <= products["S1"].items()
+    assert_no_inventory_updates(calls)
     assert sum(c["method"] == "POST" and c["endpoint"] == "wc/v3/products" for c in calls) == 1
 
 
@@ -168,8 +200,8 @@ def test_remote_change_after_confirmation_never_updates_other_id(capture):
     assert all(c["method"] == "GET" for c in calls)
 
 
-@pytest.mark.parametrize("existing", [False, True])
-def test_only_one_variant_on_published_parent(capture, monkeypatch, existing):
+@pytest.mark.parametrize("existing,inherited", [(False, False), (True, False), (True, True)])
+def test_only_one_variant_on_published_parent(capture, monkeypatch, existing, inherited):
     client, value, (calls, products, variants, _), rows = capture
     current = value["studio_draft"]
     current["product"].update(kind="Variable", parent_sku="RAMFULL", parent_name="Ramen",
@@ -177,12 +209,14 @@ def test_only_one_variant_on_published_parent(capture, monkeypatch, existing):
     current["cover_token"] = "cover"
     value["family_covers"] = {"cover": dict(mode="Crear nuevo padre", title="Ramen", sku="S1",
         parent="RAMFULL", revision="capture1", path=current["references"][0])}
-    products["RAMFULL"] = dict(id=12, sku="RAMFULL", type="variable", status="publish",
+    products["RAMFULL"] = dict(id=12, sku="RAMFULL", type="variable", status="publish", stock_quantity=81,
         attributes=[dict(name="Sabor", variation=True, options=["Limón", "Chile"] if existing else ["Limón"]),
                     dict(name="Marca", variation=False, options=["Original"])])
     if existing:
         variants["S1"] = dict(id=133, sku="S1", parent_id=12, status="draft",
-                              attributes=[{"name": "Sabor", "option": "Chile"}])
+                              attributes=[{"name": "Sabor", "option": "Chile"}], **INVENTORY)
+        if inherited:
+            variants["S1"].update(manage_stock="parent", stock_quantity=81)
     variants["V2"] = dict(id=99, sku="V2", parent_id=12, status="publish")
     sibling = deepcopy(variants["V2"])
     request = requests.Session.request
@@ -200,8 +234,17 @@ def test_only_one_variant_on_published_parent(capture, monkeypatch, existing):
     monkeypatch.setattr(requests.Session, "request", with_defaults)
     result = review(client)
     assert result["parent_status"] == "publish"
-    job = run(client, save(client, result["token"])["job_id"])
+    assert result["review_stock"] == inherited
+    approval = {"local_stock": 9, "stock_confirmed": True} if inherited else {}
+    job = run(client, save(client, result["token"], **approval)["job_id"])
     assert job["status"] == "completed", job
+    expected = 81 if inherited else 37 if existing else 0
+    assert result["stock"] == variants["S1"]["stock_quantity"] == expected
+    assert_sheet_quantity(rows[0], 9 if inherited else expected)
+    if inherited:
+        assert variants["S1"]["manage_stock"] == "parent"
+    assert products["RAMFULL"]["stock_quantity"] == 81
+    assert_no_inventory_updates(calls)
     assert variants["S1"]["image"] == {"id": 33}
     assert variants["S1"]["status"] == "publish" and variants["S1"]["regular_price"] == "35.00"
     assert products["RAMFULL"]["attributes"][1]["options"] == ["Original"]
@@ -270,3 +313,73 @@ def test_stale_create_cannot_publish_an_unreviewed_draft(capture, monkeypatch):
     assert failed["status"] == "failed" and len(rows) == 1
     assert all(c["method"] == "GET" for c in calls)
     assert products["S1"]["status"] == "draft"
+
+
+@pytest.mark.parametrize("mode,quantity", [(False, None), (False, 45), (True, None), (True, -3)])
+def test_unverified_quantity_requires_a_separate_local_count(capture, mode, quantity):
+    client, _, (calls, products, *_), rows = capture
+    product = products["S1"] = dict(sku="S1", id=37, type="simple", status="publish",
+                                    manage_stock=mode, stock_quantity=quantity,
+                                    stock_status="onbackorder", backorders="yes")
+    before = {k: product[k] for k in INVENTORY}
+    result = review(client)
+    assert result["current_stock"] == before and result["review_stock"]
+    assert result["local_stock"] is None
+    body = {"confirm": True, "woo_token": result["token"]}
+    for extra in ({}, {"stock_confirmed": True}, {"local_stock": 9}):
+        assert client.post("/api/save", json={**body, **extra}, headers=ORIGIN).status_code == 409
+    assert not rows
+    job = save(client, result["token"], stock_confirmed=True, local_stock=9)
+    assert run(client, job["job_id"])["status"] == "completed"
+    assert_sheet_quantity(rows[0], 9)
+    assert before.items() <= product.items()
+    assert_no_inventory_updates(calls)
+
+
+@pytest.mark.parametrize("change", [{"stock_quantity": 21}, {"manage_stock": False},
+                                    {"stock_status": "outofstock"}, {"backorders": "no"}])
+def test_stale_inventory_before_drive_requires_new_review(capture, change):
+    client, _, (calls, products, *_), rows = capture
+    products["S1"] = dict(id=16, sku="S1", type="simple", status="publish", **INVENTORY)
+    token = review(client)["token"]
+    products["S1"].update(change)
+    result = client.post("/api/save", json={"confirm": True, "woo_token": token}, headers=ORIGIN)
+    assert result.status_code == 409 and not rows
+    assert all(c["method"] == "GET" for c in calls)
+
+
+def test_queue_stock_drift_retries_only_after_separate_review(capture):
+    client, _, (calls, products, *_), rows = capture
+    products["S1"] = dict(id=16, sku="S1", type="simple", status="draft", **INVENTORY)
+    pending = save(client, review(client)["token"])
+    products["S1"]["stock_quantity"] = 34
+    assert run(client, pending["job_id"])["status"] == "failed"
+    assert all(c["method"] == "GET" for c in calls)
+    result = review(client)
+    assert result["stock"] == 34 and result["local_stock"] == 37 and result["review_stock"]
+    body = {"confirm": True, "token": result["token"]}
+    assert client.post(BASE + "retry", json=body, headers=ORIGIN).status_code == 409
+    retry = client.post(BASE + "retry", json={**body, "stock_confirmed": True}, headers=ORIGIN)
+    assert run(client, retry.json()["job"]["id"])["status"] == "completed"
+    assert len(rows) == 1 and rows[0]["Existencias"] == 37
+    assert products["S1"]["stock_quantity"] == 34
+    assert_no_inventory_updates(calls)
+
+
+def test_stock_drift_during_media_upload_prevents_put(capture, monkeypatch):
+    client, _, (calls, products, *_), rows = capture
+    products["S1"] = dict(id=16, sku="S1", type="simple", status="draft", **INVENTORY)
+    pending = save(client, review(client)["token"])
+    request = requests.Session.request
+
+    def sale(session, method, url, **kwargs):
+        response = request(session, method, url, **kwargs)
+        if method == "POST" and url.endswith("/media"):
+            products["S1"]["stock_quantity"] -= 1
+        return response
+
+    monkeypatch.setattr(requests.Session, "request", sale)
+    assert run(client, pending["job_id"])["status"] == "failed"
+    assert len(rows) == 1 and products["S1"]["stock_quantity"] == 36
+    assert products["S1"]["status"] == "draft"
+    assert not any(c["method"] == "PUT" for c in calls)

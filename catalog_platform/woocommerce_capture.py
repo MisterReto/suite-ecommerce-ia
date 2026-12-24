@@ -101,6 +101,56 @@ def identity(pair):
     return [[row["id"], row["status"]] if row else None for row in pair]
 
 
+STOCK_CHANGED = "Las existencias de WooCommerce cambiaron. Revisa el inventario y confirma de nuevo."
+
+
+def stock_state(item):
+    """Only the exact SKU can supply local units. Parent stock is shared."""
+    if item is None:
+        return None
+    return {key: item.get(key) for key in
+            ("manage_stock", "stock_quantity", "stock_status", "backorders")}
+
+
+def stock_plan(item, initial, retry):
+    state = stock_state(item)
+    if state is None:
+        return {"current_stock": None, "stock": initial, "local_stock": initial,
+                "review_stock": False}
+    quantity = state["stock_quantity"]
+    verified = (state["manage_stock"] is True and type(quantity) is int
+                and 0 <= quantity <= 1000000)
+    # A retry refers to the original local save. Never append or edit it again.
+    local = initial if retry else (quantity if verified else None)
+    return {"current_stock": state, "stock": quantity, "local_stock": local,
+            "review_stock": not verified or local != quantity}
+
+
+def reviewed_quantity(plan, confirmed, supplied):
+    if plan["review_stock"] and confirmed is not True:
+        raise ValueError("Confirma por separado la revisión de existencias.")
+    if plan["local_stock"] is not None:
+        if supplied is not None:
+            raise ValueError("La publicación no permite sustituir las existencias verificadas.")
+        return plan["local_stock"]
+    if type(supplied) is not int or not 0 <= supplied <= 1000000:
+        raise ValueError("Indica las existencias locales verificadas para este SKU.")
+    return supplied
+
+
+def check_stock(item, expected):
+    if stock_state(item) != expected:
+        raise ValueError(STOCK_CHANGED)
+
+
+def apply_local_stock(record, publication, quantity):
+    """Keep the Sheet row and the queued snapshot consistent, including after serialization."""
+    sku = record["sku"]
+    bucket = "VARIANTES" if record["sku_padre"] else "SIMPLES"
+    for row in (record, publication["COMPLETA"][sku], publication[bucket][sku]):
+        row["Existencias"] = quantity
+
+
 def binding(value, current):
     return fingerprint({"revision": current["revision"], "product": current["product"],
                         "images": {k: [v["id"], v["approved"]] for k, v in current["images"].items()},
@@ -155,12 +205,15 @@ def preview(data: Review, request: Request, value=Depends(context)):
         if source["VARIANTES"]:
             engine.ns["atributos_padre"]([row])
         product, item = targets(engine, selection)
+        if saved and saved.get("existing_id") and (not item or item["id"] != saved["existing_id"]):
+            raise ValueError("El SKU original cambió o ya no existe. Verifica el inventario antes de continuar.")
+        plan = stock_plan(item, check["stock_quantity"], bool(saved))
         token = secrets.token_hex(32)
         value["woo_review"] = {"token": token, "expires": time.time() + 600, "binding": key,
-            "source": source, "selection": selection, "store": store_url(), "retry": bool(saved),
+            "source": source, "selection": selection, "store": store_url(), "retry": bool(saved), "plan": plan,
             "previous": saved.get("job_id") if saved else None, "targets": identity((product, item))}
         return {"token": token, "name": row["nombre_producto"], "sku": sku, "store": store_url(),
-                "price": check["regular_price"], "stock": check["stock_quantity"],
+                "price": check["regular_price"], **plan,
                 "status": item["status"] if item else "new", "parent_sku": row["sku_padre"],
                 "parent_status": product["status"] if product and row["sku_padre"] else None}
     except HTTPException:
@@ -172,14 +225,30 @@ def preview(data: Review, request: Request, value=Depends(context)):
             engine.close()
 
 
-def confirmed(value, current, token, retry):
+def confirmed(value, current, token, retry, *, stock_confirmed=False, local_stock=None):
     admin(value)
     review = value.get("woo_review")
-    if (not review or review["expires"] < time.time() or review["token"] != token
+    if (not review or "plan" not in review or review["expires"] < time.time() or review["token"] != token
             or review["binding"] != binding(value, current) or review["retry"] != retry
             or review["store"] != store_url()):
         raise HTTPException(409, CHANGED)
-    return review
+    try:
+        quantity = reviewed_quantity(review["plan"], stock_confirmed, local_stock)
+        if not retry:
+            # Recheck before starting the Drive job, outside the Sheet lock.
+            engine = Exporter(review["source"])
+            try:
+                pair = targets(engine, review["selection"])
+                if identity(pair) != review["targets"]:
+                    raise ValueError(CHANGED)
+                check_stock(pair[1], review["plan"]["current_stock"])
+            finally:
+                engine.close()
+    except ValueError as exc:
+        raise HTTPException(409, safe_error(exc)) from None
+    except Exception as exc:
+        raise HTTPException(503, safe_error(exc)) from None
+    return dict(review, local_stock=quantity)
 
 
 def submit(value, current, review):
@@ -190,7 +259,8 @@ def submit(value, current, review):
         raise HTTPException(409, CHANGED)
     previous = review["previous"]
     key = sha256(f"capture:{capture_bridge.event_id(value, current)}:{previous}".encode()).hexdigest()
-    options = {"images": True, "stock": True, "tags": False, "status": "publish",
+    options = {"images": True, "stock": review["targets"][1] is None,
+               "capture_stock": review["plan"]["current_stock"], "tags": False, "status": "publish",
                "allow_published_family": True, "capture_targets": review["targets"]}
     preview = {"selection": review["selection"], "source": saved["source"], "store_url": saved["store"],
                "token": fingerprint(saved["source"], review["selection"], options), "options": options}
@@ -212,13 +282,14 @@ def submit(value, current, review):
 class Retry(BaseModel):
     token: str = Field(min_length=64, max_length=64)
     confirm: bool = False
+    stock_confirmed: bool = Field(default=False, strict=True)
 
 
 @router.post("/retry", status_code=202)
 def retry(data: Retry, value=Depends(context)):
     from studio_api import draft
     current = draft(value)
-    review = confirmed(value, current, data.token, retry=True)
+    review = confirmed(value, current, data.token, retry=True, stock_confirmed=data.stock_confirmed)
     if not data.confirm or not current.get("saved") or not current.get("woo_capture"):
         raise HTTPException(422, "Confirma la publicación del producto guardado.")
     return {"job": submit(value, current, review)}
@@ -249,13 +320,14 @@ def publish(engine, selection, options):
     product, item = targets(engine, selection)
     if identity((product, item)) != options["capture_targets"]:
         raise ValueError("El SKU o su estado cambió en WooCommerce. Revisa la publicación otra vez.")
+    check_stock(item, options.get("capture_stock"))
     row = ns["COMPLETA"][sku]
     if item:
         # The Colab uploader deliberately skips existing products. Only update a
         # reviewed ID and never replace parent metadata or sibling variations.
         if kind == "simple":
-            fields = ns["datos_base"](row, "simple", True, False)
-            changes = {k: fields[k] for k in ("name", "regular_price", "manage_stock", "stock_quantity",
+            fields = ns["datos_base"](row, "simple", False, False)
+            changes = {k: fields[k] for k in ("name", "regular_price",
                         "description", "short_description", "categories") if fields.get(k) != "" and fields.get(k) != []}
             changes["images"] = ns["imagenes_woocommerce"](sku)
             path = f"products/{item['id']}"
@@ -264,11 +336,12 @@ def publish(engine, selection, options):
             changes = {"description": row["descripcion_larga"],
                        "image": {"id": ns["subir_imagen"](ns["fotos_sku"](sku)[0])}}
             ns["incluir_precio"](changes, row)
-            ns["incluir_stock"](changes, row, True)
             path = f"products/{product['id']}/variations/{item['id']}"
         # Media uploads can be slow. Check the identity again before the PUT.
-        if identity(targets(engine, selection)) != options["capture_targets"]:
+        latest = targets(engine, selection)
+        if identity(latest) != options["capture_targets"]:
             raise ValueError(CHANGED)
+        check_stock(latest[1], options.get("capture_stock"))
         changes["status"] = "publish"
         if kind == "simple":
             changes["catalog_visibility"] = "visible"
@@ -280,7 +353,8 @@ def publish(engine, selection, options):
     # sequence. Existing variants are skipped by the uploader.
     if not item or kind == "variant":
         guard_creation(engine, product, item)
-        engine.execute(kind, sku, options)
+        # Even an older queued job must never enable stock writes for an existing SKU.
+        engine.execute(kind, sku, dict(options, stock=item is None and options["stock"]))
     parent, published = targets(engine, selection)
     created_id = next((e["id"] for e in engine.events
                        if e["action"] in ("producto_creado", "variante_creada") and e["sku"] == sku), None)
