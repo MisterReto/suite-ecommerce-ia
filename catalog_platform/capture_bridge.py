@@ -163,7 +163,7 @@ def mark_saved(db, value, current):
     state = unseal(record.encrypted_credentials)
     if state.get("revision") != current["revision"]:
         return  # A completed save belongs only to its original product.
-    for key in ("saved", "sync_status", "sync_error", "master_product_id"):
+    for key in ("saved", "sync_status", "sync_error", "master_product_id", "woo_capture"):
         if key in current:
             state[key] = deepcopy(current[key])
         else:

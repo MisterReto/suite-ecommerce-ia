@@ -19,6 +19,8 @@ from . import queue
 router = APIRouter(prefix="/api/woocommerce")
 from .reconciliation_api import router as reconciliation_router
 router.include_router(reconciliation_router)
+from .woocommerce_capture import router as capture_router
+router.include_router(capture_router)
 
 
 class Selection(BaseModel):

@@ -108,6 +108,7 @@ class Settings(BaseModel):
 # Datos y confirmación del guardado explícito de una captura.
 class Save(BaseModel):
     confirm: bool
+    woo_token: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 # Valida/restaura la sesión antes de usar fotos, configuración o borrador.
@@ -198,6 +199,8 @@ def view(value):
             "back_id": current.get("back_id"), "context": current["context"],
             "product": dict(current["product"]), "images": images,
             "brief": deepcopy(current.get("brief")), "saved": current.get("saved"),
+            "woo": ({k: current["woo_capture"].get(k) for k in ("job_id", "error")}
+                    if current.get("saved") and current.get("woo_capture") else None),
             "cover_id": current.get("cover_id"), "cover_message": current.get("cover_message"),
             "variant_report": current.get("variant_report"), "variant_recommendation": current.get("variant_recommendation"),
             "identity_review": deepcopy(current.get("identity_review")), "sync_status": current.get("sync_status"),
@@ -783,6 +786,30 @@ def family_cover(request: Request, value=Depends(editor)):
     return start_job(value, "Preparando portada", action)
 
 
+def capture_save_args(value, current, request):
+    """Shared identity, parent and field checks for review and final save."""
+    from catalog_platform import capture_bridge
+    p = current["product"]
+    result = capture_bridge.check(value, p)
+    current["identity_review"] = result
+    if result["status"] == "duplicate":
+        raise ValueError(result["message"])
+    if not result["complete"]:
+        raise ValueError("La verificación de coincidencias quedó incompleta. Revisa el catálogo y Google Sheets antes de guardar.")
+    value.pop("capture_parent_record", None)
+    if p["kind"] == "Variable" and p["parent_mode"] == EXISTING_PARENT:
+        parent = next((r for r in result["parents"] if text(r.get("sku")) == p["parent_sku"]), None)
+        if parent and parent.get("_source") == "PostgreSQL":
+            parent = dict(parent)
+            if isinstance(parent.get("atributo_valor"), list):
+                parent["atributo_valor"] = ", ".join(parent["atributo_valor"])
+            value["capture_parent_record"] = parent
+    return (p["sku"], p["kind"], p["parent_sku"], p["name"], p["brand"],
+        p["size"], p["attribute"], p["attribute_value"], p["price"], p["category"], p["subcategory"],
+        p["tags"], p["short_description"], p["description"], p["barcode"], p["parent_mode"], p["parent_name"],
+        current.get("cover_token"), request)
+
+
 # Guarda la captura confirmada con ProductCapture y registra el resultado durable para
 # recuperar respuestas perdidas.
 @app.post("/api/save")
@@ -794,31 +821,19 @@ def save(data: Save, request: Request, value=Depends(editor)):
         raise HTTPException(422, "Confirma la revisión del producto.")
     if any(not item.get("approved") for item in current["images"].values()):
         raise HTTPException(409, "Aprueba las imágenes generadas antes de guardarlas.")
+    review = None
+    if data.woo_token:
+        from catalog_platform.woocommerce_capture import confirmed
+        review = confirmed(value, current, data.woo_token, retry=False)
+
     def write(update):
-        p = current["product"]
         from catalog_platform import capture_bridge
         if current.get("save_phase") == "saving":
             if capture_bridge.recover_saved(value, current):
                 return
-        result = capture_bridge.check(value, p)
-        current["identity_review"] = result
-        if result["status"] == "duplicate":
-            raise ValueError(result["message"])
-        if not result["complete"]:
-            raise ValueError("La verificación de coincidencias quedó incompleta. Revisa el catálogo y Google Sheets antes de guardar.")
-        value.pop("capture_parent_record", None)
-        if p["kind"] == "Variable" and p["parent_mode"] == EXISTING_PARENT:
-            parent = next((r for r in result["parents"] if text(r.get("sku")) == p["parent_sku"]), None)
-            if parent and parent.get("_source") == "PostgreSQL":
-                parent = dict(parent)
-                if isinstance(parent.get("atributo_valor"), list):
-                    parent["atributo_valor"] = ", ".join(parent["atributo_valor"])
-                value["capture_parent_record"] = parent
+        args = capture_save_args(value, current, request)
         update(20, "Verificando duplicados y guardando en Drive…")
-        result = runtime.captura.save(p["sku"], p["kind"], p["parent_sku"], p["name"], p["brand"],
-            p["size"], p["attribute"], p["attribute_value"], p["price"], p["category"], p["subcategory"],
-            p["tags"], p["short_description"], p["description"], p["barcode"], p["parent_mode"], p["parent_name"],
-            current.get("cover_token"), request)
+        result = runtime.captura.save(*args, **({"woo_review": review} if review else {}))
         if not result.startswith("💾"):
             raise ValueError(result)
         current["saved"] = result
@@ -837,7 +852,15 @@ def save(data: Save, request: Request, value=Depends(editor)):
         with sheet_write_guard(value):
             value.pop("capture_snapshot", None)
             write(update)
-    return start_job(value, "Guardando producto", action)
+        if review and current.get("woo_capture"):
+            from catalog_platform.woocommerce_capture import submit
+            try:
+                submit(value, current, review)
+            except HTTPException as exc:
+                current["woo_capture"]["error"] = str(exc.detail)
+            except Exception:
+                current["woo_capture"]["error"] = "No se pudo iniciar la publicación."
+    return start_job(value, "Guardando en Drive" if review else "Guardando producto", action)
 
 
 # Busca una imagen asociada al registro identificado del inventario.

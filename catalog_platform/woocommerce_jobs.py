@@ -34,6 +34,7 @@ def public_job(job, payload=None):
             pass
     message = html.unescape(safe_error(ValueError(message)))
     return {"id": job.id, "batch_id": job.batch_id, "status": job.status, "progress": job.progress,
+        "product_url": payload.get("product_url") if job.status == "completed" else None,
         "message": message, "selection": payload.get("selection"),
         "events": payload.get("events", [])[-100:], "uncertain": bool(payload.get("in_flight")),
         "store": payload.get("store_url"), "created_at": job.created_at.isoformat() if job.created_at else None}
@@ -173,7 +174,12 @@ def process(job, owner):
                       on_event=event, on_cache=media_cache, media_cache=cache)
     try:
         selection = payload["selection"]
-        engine.execute(selection["kind"], selection["sku"], payload["options"])
+        if "capture_targets" in payload["options"]:
+            from .woocommerce_capture import publish
+            url = publish(engine, selection, payload["options"])
+            queue.checkpoint(job["id"], owner, updates={"product_url": url})
+        else:
+            engine.execute(selection["kind"], selection["sku"], payload["options"])
         with transaction() as db:
             audit(db, job["tenant_id"], job["actor"], "woocommerce.export.completed",
                   after={"job_id": job["id"], "selection": selection})

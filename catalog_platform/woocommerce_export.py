@@ -363,13 +363,17 @@ class Exporter:
             axis["options"] = list(dict.fromkeys([*old.get("options", []), *axis["options"]]))
             if old.get("id"):
                 axis["id"] = old["id"]
-            payload = {"attributes": [axis]}
-            if parent.get("Marca", "").strip():
+            # Direct capture may extend the existing axis, never discard
+            # descriptive attributes or change a shared family's brand.
+            direct = "capture_targets" in options
+            descriptive = [a for a in existing.get("attributes", []) if not a.get("variation")] if direct else []
+            payload = {"attributes": [axis, *descriptive]}
+            if not direct and parent.get("Marca", "").strip():
                 payload["meta_data"] = [{"key":"_rincon_marca", "value":parent["Marca"].strip()}]
-            if len(existing.get("attributes", [])) != 1 or not set(axis["options"]).issubset(old.get("options", [])):
+            if len(existing.get("attributes", [])) != len(payload["attributes"]) or not set(axis["options"]).issubset(old.get("options", [])):
                 updated = self.ns["wc"]("PUT", f"products/{existing['id']}", data=payload)
                 confirmed = [a for a in updated.get("attributes", []) if a.get("variation")]
-                if (len(updated.get("attributes", [])) != 1 or len(confirmed) != 1
+                if (len(updated.get("attributes", [])) != len(payload["attributes"]) or len(confirmed) != 1
                         or confirmed[0].get("name", "").casefold() != axis["name"].casefold()
                         or not set(axis["options"]).issubset(confirmed[0].get("options", []))):
                     raise ValueError("WooCommerce no confirmó las opciones del atributo del padre. Revisa la familia antes de reintentar.")

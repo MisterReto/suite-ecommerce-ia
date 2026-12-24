@@ -300,60 +300,84 @@ class ProductCapture:
             pass
         return self.cover(kind, mode, parent, title, sku, reference, request)
 
-    def save(self, sku, kind, parent, name, brand, size, attribute, value, price,
+    def prepare_save(self, sku, kind, parent, name, brand, size, attribute, value, price,
              category, subcategory, tags, short, long, code, mode, title, cover_token,
              request: Request):
+        session = self.session(request)
+        if not text(name):
+            raise ValueError("Captura el nombre del producto.")
+        session.pop("capture_snapshot", None)
+        service, sheet, rows = self.snapshot(session)
+        images = self.draft_images(session, text(sku))
+        current = session.get("studio_draft", {})
+        if current.get("revision") == session.get("capture_revision") and current.get("product", {}).get("sku") == text(sku):
+            for index, path in enumerate(self._references(session, current.get("references", []))):
+                side = "frente" if index == 0 else "reverso"
+                images.append((f"{sku}_referencia_{side}.jpg", path))
+        record = {"sku": text(sku), "tipo": "variation" if kind == "Variable" else "simple",
+                  "sku_padre": text(parent) if kind == "Variable" else "", "nombre_producto": text(name),
+                  "Marca": text(brand), "gramaje": text(size), "atributo_nombre": text(attribute),
+                  "atributo_valor": text(value) or text(size), "precio": price or 0, "Existencias": 0,
+                  "categorias": f"{category} > {subcategory}" if category and subcategory else text(category or subcategory),
+                  "etiquetas": tags, "descripcion_corta": short, "descripcion_larga": long,
+                  "codigo_barras": barcode(code),
+                  "imagenes": ",".join(name for name, _ in images)}
+        info = None
+        if kind == "Variable":
+            info = session.get("family_covers", {}).get(cover_token)
+            if not info or (info["parent"], info["title"], info["sku"], info["mode"]) != (parent, title, sku, mode) or info.get("revision") != session.get("capture_revision") or not Path(info["path"]).is_file():
+                raise ValueError("Prepara o actualiza la portada del padre antes de guardar la variación.")
+            record["_parent_cover"] = f"{parent}_portada_{cover_token}.jpg"
+            if mode == NEW_PARENT:
+                record["_new_parent"] = {"sku": parent, "tipo": "variable", "sku_padre": "",
+                    "nombre_producto": title, "Marca": brand, "categorias": record["categorias"], "etiquetas": tags,
+                    "descripcion_corta": f"{title}. Selecciona una variación para consultar su presentación.",
+                    "descripcion_larga": f"Familia de productos {title}. Selecciona una opción para consultar sus características, precio y disponibilidad."}
+            elif not any(text(row.get("sku")) == text(parent) for row in rows):
+                # A parent captured in the master may not yet have a Sheet
+                # row. The caller supplied this authenticated master row.
+                source_parent = session.get("capture_parent_record")
+                if not source_parent or text(source_parent.get("sku")) != text(parent):
+                    raise ValueError("El padre no está en el inventario compatible. Revisa su ficha antes de guardar.")
+                record["_new_parent"] = source_parent
+        # Validate before uploading; the adapter repeats validation on a fresh
+        # Sheet snapshot under a lock before one atomic parent+child write.
+        values = [list(MASTER_COLUMNS) + ["", "", "", "", "atributo_nombre", "atributo_valor", "codigo_barras"]]
+        values += [[r.get(k, "") for k in MASTER_COLUMNS] + ["", "", "", "", r.get("atributo_nombre", ""), r.get("atributo_valor", ""), r.get("codigo_barras", "")] for r in rows]
+        prepare_capture_updates(values, record)
+        parent_row = record.get("_new_parent") or next(
+            (r for r in rows if record["sku_padre"] and text(r.get("sku")) == record["sku_padre"]), None)
+        return session, service, sheet, current, record, parent_row, images, info
+
+    def save(self, sku, kind, parent, name, brand, size, attribute, value, price,
+             category, subcategory, tags, short, long, code, mode, title, cover_token,
+             request: Request, *, woo_review=None):
         try:
-            session = self.session(request)
-            if not text(name):
-                raise ValueError("Captura el nombre del producto.")
-            session.pop("capture_snapshot", None)
-            service, sheet, rows = self.snapshot(session)
-            images = self.draft_images(session, text(sku))
-            current = session.get("studio_draft", {})
-            if current.get("revision") == session.get("capture_revision") and current.get("product", {}).get("sku") == text(sku):
-                for index, path in enumerate(self._references(session, current.get("references", []))):
-                    side = "frente" if index == 0 else "reverso"
-                    images.append((f"{sku}_referencia_{side}.jpg", path))
-            record = {"sku": text(sku), "tipo": "variation" if kind == "Variable" else "simple",
-                      "sku_padre": text(parent) if kind == "Variable" else "", "nombre_producto": text(name),
-                      "Marca": text(brand), "gramaje": text(size), "atributo_nombre": text(attribute),
-                      "atributo_valor": text(value) or text(size), "precio": price or 0, "Existencias": 0,
-                      "categorias": f"{category} > {subcategory}" if category and subcategory else text(category or subcategory),
-                      "etiquetas": tags, "descripcion_corta": short, "descripcion_larga": long,
-                      "codigo_barras": barcode(code),
-                      "imagenes": ",".join(name for name, _ in images)}
-            info = None
-            if kind == "Variable":
-                info = session.get("family_covers", {}).get(cover_token)
-                if not info or (info["parent"], info["title"], info["sku"], info["mode"]) != (parent, title, sku, mode) or info.get("revision") != session.get("capture_revision") or not Path(info["path"]).is_file():
-                    raise ValueError("Prepara o actualiza la portada del padre antes de guardar la variación.")
-                record["_parent_cover"] = f"{parent}_portada_{cover_token}.jpg"
-                if mode == NEW_PARENT:
-                    record["_new_parent"] = {"sku": parent, "tipo": "variable", "sku_padre": "",
-                        "nombre_producto": title, "Marca": brand, "categorias": record["categorias"], "etiquetas": tags,
-                        "descripcion_corta": f"{title}. Selecciona una variación para consultar su presentación.",
-                        "descripcion_larga": f"Familia de productos {title}. Selecciona una opción para consultar sus características, precio y disponibilidad."}
-                elif not any(text(row.get("sku")) == text(parent) for row in rows):
-                    # A parent captured in the master may not yet have a Sheet
-                    # row. The caller supplied this authenticated master row.
-                    source_parent = session.get("capture_parent_record")
-                    if not source_parent or text(source_parent.get("sku")) != text(parent):
-                        raise ValueError("El padre no está en el inventario compatible. Revisa su ficha antes de guardar.")
-                    record["_new_parent"] = source_parent
-            # Validate before uploading; the adapter repeats validation on a fresh
-            # Sheet snapshot under a lock before one atomic parent+child write.
-            values = [list(MASTER_COLUMNS) + ["", "", "", "", "atributo_nombre", "atributo_valor", "codigo_barras"]]
-            values += [[r.get(k, "") for k in MASTER_COLUMNS] + ["", "", "", "", r.get("atributo_nombre", ""), r.get("atributo_valor", ""), r.get("codigo_barras", "")] for r in rows]
-            prepare_capture_updates(values, record)
+            session, service, sheet, current, record, parent_row, images, info = self.prepare_save(
+                sku, kind, parent, name, brand, size, attribute, value, price, category,
+                subcategory, tags, short, long, code, mode, title, cover_token, request)
+            if woo_review:
+                from catalog_platform.woocommerce_capture import snapshot
+                publication = snapshot(session, current, record, parent_row, images)
+                if publication != woo_review["source"]:
+                    raise ValueError("La captura cambió. Revisa la publicación otra vez.")
+            if current:
+                current.pop("woo_capture", None)
+            uploaded = {}
             if images or info:
                 _, folder, _, _ = self.backend["_preparar_estructura"](service, session)
                 for filename, path in images:
-                    self.backend["_subir_imagen_drive"](service, folder, filename, path)
+                    uploaded[filename] = self.backend["_subir_imagen_drive"](service, folder, filename, path)
             if info:
                 self.backend["_subir_imagen_drive"](service, folder, record["_parent_cover"], info["path"])
             if current and current.get("revision") == session.get("capture_revision"):
                 from catalog_platform.capture_bridge import checkpoint
+                if woo_review:
+                    for item in publication["ARCHIVOS"]:
+                        item["id"] = uploaded.get(item["name"])
+                        if not item["id"]:
+                            raise ValueError("Drive no confirmó una imagen aprobada.")
+                    current["woo_capture"] = {"source": publication, "store": woo_review["store"]}
                 current["save_phase"] = "saving"
                 try:
                     checkpoint(session, current)
